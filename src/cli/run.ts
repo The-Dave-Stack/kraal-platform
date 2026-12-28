@@ -5,7 +5,6 @@ import { startKraalMcpStdioServer } from '../mcp/server.js';
 import { runNodeChecks } from '../node/checks.js';
 import { DEFAULT_PER_NODE_TIMEOUT_MS } from '../node/fleet.js';
 import { exitCodeForReport, formatNodeCheckJson, formatNodeCheckTable } from '../node/format.js';
-import { LIFECYCLE_SCHEMA_VERSION } from '../node/lifecycle-types.js';
 import { getNodesStatus } from '../node/status.js';
 import {
   exitCodeForNodesStatus,
@@ -20,20 +19,20 @@ import {
 import { getAgentsStatus } from '../telemetry/sources/agents.js';
 import { TELEMETRY_DEFAULT_PER_NODE_TIMEOUT_MS } from '../telemetry/types.js';
 import { registerAgentCommand } from './commands/agent.js';
+import { defaultHostPrepareHandler } from './commands/host-prepare.js';
 import { registerHostCommand } from './commands/host.js';
 import { registerMcpCommand } from './commands/mcp.js';
+import { defaultNodeInitHandler } from './commands/node-init.js';
+import { defaultNodeSyncHandler } from './commands/node-sync.js';
 import { registerNodeCommand } from './commands/node.js';
 import type {
   AgentStatusHandler,
   CliDeps,
   CliIo,
   CliRuntime,
-  HostPrepareHandler,
   McpHandler,
   NodeCheckHandler,
-  NodeInitHandler,
   NodeStatusHandler,
-  NodeSyncHandler,
 } from './types.js';
 import { getPackageVersion } from './version.js';
 
@@ -45,30 +44,6 @@ const defaultIo: CliIo = {
     process.stderr.write(text);
   },
 };
-
-function emitNotImplemented(command: string, json: boolean, io: CliIo): number {
-  const message = `${command} is not yet implemented.`;
-  if (json) {
-    io.stdout(
-      `${JSON.stringify(
-        {
-          ok: false,
-          schemaVersion: LIFECYCLE_SCHEMA_VERSION,
-          command,
-          error: {
-            code: 'NOT_IMPLEMENTED',
-            message,
-          },
-        },
-        null,
-        2,
-      )}\n`,
-    );
-  } else {
-    io.stderr(`Error [NOT_IMPLEMENTED]: ${message}\n`);
-  }
-  return 1;
-}
 
 const defaultNodeCheckHandler: NodeCheckHandler = async (node, options, { hc, io }) => {
   const report = await runNodeChecks(node, hc);
@@ -115,15 +90,6 @@ const defaultAgentStatusHandler: AgentStatusHandler = async (options, { hc, io }
   }
   return exitCodeForAgentsStatus(result);
 };
-
-const defaultHostPrepareHandler: HostPrepareHandler = async (options, { io }) =>
-  emitNotImplemented('host prepare', options.json, io);
-
-const defaultNodeInitHandler: NodeInitHandler = async (options, { io }) =>
-  emitNotImplemented('node init', options.json, io);
-
-const defaultNodeSyncHandler: NodeSyncHandler = async (options, { io }) =>
-  emitNotImplemented('node sync', options.json, io);
 
 const defaultMcpHandler: McpHandler = async ({ hc, version }) => {
   const handle = await startKraalMcpStdioServer({ hc, version });

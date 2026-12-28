@@ -1,8 +1,33 @@
 import { Option } from 'commander';
 import type { Command } from 'commander';
 
-import type { CliRuntime } from '../types.js';
+import { LIFECYCLE_SCHEMA_VERSION } from '../../node/lifecycle-types.js';
+import type { CliRuntime, NodeSyncHandler } from '../types.js';
 import { parseNodeNameArgument } from './node-check.js';
+
+export const defaultNodeSyncHandler: NodeSyncHandler = async (options, { io }) => {
+  const message = 'node sync is not yet implemented.';
+  if (options.json) {
+    io.stdout(
+      `${JSON.stringify(
+        {
+          ok: false,
+          schemaVersion: LIFECYCLE_SCHEMA_VERSION,
+          command: 'node sync',
+          error: {
+            code: 'NOT_IMPLEMENTED',
+            message,
+          },
+        },
+        null,
+        2,
+      )}\n`,
+    );
+  } else {
+    io.stderr(`Error [NOT_IMPLEMENTED]: ${message}\n`);
+  }
+  return 1;
+};
 
 export function registerNodeSyncCommand(nodeCommand: Command, runtime: CliRuntime): Command {
   return nodeCommand

@@ -1,9 +1,34 @@
 import { InvalidArgumentError, Option } from 'commander';
 import type { Command } from 'commander';
 
+import { LIFECYCLE_SCHEMA_VERSION } from '../../node/lifecycle-types.js';
 import type { NodeInitType } from '../../node/lifecycle-types.js';
-import type { CliRuntime } from '../types.js';
+import type { CliRuntime, NodeInitHandler } from '../types.js';
 import { parseNodeNameArgument } from './node-check.js';
+
+export const defaultNodeInitHandler: NodeInitHandler = async (options, { io }) => {
+  const message = 'node init is not yet implemented.';
+  if (options.json) {
+    io.stdout(
+      `${JSON.stringify(
+        {
+          ok: false,
+          schemaVersion: LIFECYCLE_SCHEMA_VERSION,
+          command: 'node init',
+          error: {
+            code: 'NOT_IMPLEMENTED',
+            message,
+          },
+        },
+        null,
+        2,
+      )}\n`,
+    );
+  } else {
+    io.stderr(`Error [NOT_IMPLEMENTED]: ${message}\n`);
+  }
+  return 1;
+};
 
 function parseNodeInitType(value: string): NodeInitType {
   if (value === 'incus' || value === 'native') {
