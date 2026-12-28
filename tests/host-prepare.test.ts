@@ -194,7 +194,7 @@ describe('host prepare (E4-04, E4-05)', () => {
     expect(calls.filter(isMutatingCall)).toHaveLength(0);
   });
 
-  it('evaluateUfwNonLockout rejects explicit SSH deny and loopback deny', () => {
+  it('evaluateUfwNonLockout rejects explicit SSH deny, loopback deny, and missing Status/Default headers (fail-closed)', () => {
     const sshDenied = [
       'Status: active',
       'Default: allow (incoming), allow (outgoing), deny (routed)',
@@ -209,6 +209,21 @@ describe('host prepare (E4-04, E4-05)', () => {
       'Anywhere on lo             DENY IN     Anywhere',
     ].join('\n');
     expect(evaluateUfwNonLockout(loopbackDenied).safe).toBe(false);
+
+    // Missing Status: header fails closed
+    expect(evaluateUfwNonLockout('').safe).toBe(false);
+    expect(
+      evaluateUfwNonLockout('Default: allow (incoming), allow (outgoing), deny (routed)').safe,
+    ).toBe(false);
+
+    // Active ufw with missing Default: header and no explicit SSH allow rule fails closed
+    expect(evaluateUfwNonLockout('Status: active\n443/tcp ALLOW IN Anywhere').safe).toBe(false);
+
+    // Active ufw with missing Default: header BUT explicit SSH allow rule passes
+    expect(evaluateUfwNonLockout('Status: active\n22/tcp ALLOW IN Anywhere').safe).toBe(true);
+
+    // Inactive ufw passes
+    expect(evaluateUfwNonLockout('Status: inactive').safe).toBe(true);
   });
 
   it('is idempotent on an already-prepared host (--apply performs 0 mutations)', async () => {

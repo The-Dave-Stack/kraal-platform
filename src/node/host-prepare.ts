@@ -134,7 +134,19 @@ export function evaluateUfwNonLockout(ufwStatusOutput: string): UfwNonLockoutChe
     .filter((line) => line.length > 0);
 
   const statusLine = lines.find((line) => /^Status:\s+/i.test(line));
-  const isInactive = statusLine ? /^Status:\s+inactive/i.test(statusLine) : false;
+  const isInactive = statusLine ? /^Status:\s+inactive\b/i.test(statusLine) : false;
+  const isActive = statusLine ? /^Status:\s+active\b/i.test(statusLine) : false;
+
+  if (!isInactive && !isActive) {
+    return {
+      safe: false,
+      reason:
+        'Unable to determine ufw status (missing "Status: active|inactive" header); failing closed to avoid operator lockout.',
+      details: [
+        'Verify "ufw status verbose" returns a valid status header before running kraalctl host prepare.',
+      ],
+    };
+  }
 
   const defaultLine = lines.find((line) => /^Default:\s+/i.test(line));
   const incomingPolicyMatch = defaultLine?.match(/(\w+)\s*\(incoming\)/i);
@@ -184,11 +196,13 @@ export function evaluateUfwNonLockout(ufwStatusOutput: string): UfwNonLockoutChe
     /^(?:22(?:\/tcp)?|OpenSSH|ssh)\b.*\b(?:ALLOW|LIMIT)\s+IN\b/i.test(line),
   );
 
-  if (!isInactive && (incomingPolicy === 'deny' || incomingPolicy === 'reject') && !allowsSsh) {
+  if (isActive && incomingPolicy !== 'allow' && !allowsSsh) {
     return {
       safe: false,
       reason:
-        'ufw is active with a default deny/reject incoming policy and no explicit SSH (port 22) allow rule; modifying firewall rules risks operator lockout.',
+        incomingPolicy === 'unknown'
+          ? 'ufw is active with an unrecognized or missing Default incoming policy and no explicit SSH (port 22) allow rule; failing closed to prevent operator lockout.'
+          : 'ufw is active with a default deny/reject incoming policy and no explicit SSH (port 22) allow rule; modifying firewall rules risks operator lockout.',
       details: [
         "Add an explicit SSH allow rule first: ufw allow 22/tcp comment 'Allow operator SSH'",
         'Confirm operator SSH and herdr-core reachability before re-running kraalctl host prepare.',

@@ -44,7 +44,7 @@ export interface NodeInitResult extends ApplyResult {
 
 interface ExecutableNodeInitStep {
   step: PlanStep;
-  execute?: () => Promise<{ ok: boolean; error?: string }>;
+  execute?: () => Promise<{ ok: boolean; error?: string; needsRollback?: boolean }>;
   rollback?: () => Promise<{ ok: boolean; command: string; error?: string }>;
 }
 
@@ -159,16 +159,17 @@ function buildErrorResult(
     .map((s) => s.rollbackCommand!)
     .reverse();
 
+  const isInvalidName = error.code === 'INVALID_NODE_NAME';
   return {
     ok: false,
     schemaVersion: LIFECYCLE_SCHEMA_VERSION,
     command: 'node init',
     mode,
-    target: node,
+    target: sanitizeNodeInitText(node),
     nodeType,
     steps,
     rollbackCommands,
-    operatorInstructions: buildOperatorInstructions(node),
+    operatorInstructions: isInvalidName ? [] : buildOperatorInstructions(node),
     ...(rollback !== undefined ? { rollback } : {}),
     ...(warnings.length > 0 ? { warnings } : {}),
     error: {
@@ -348,9 +349,11 @@ export async function runNodeInit(options: NodeInitRunOptions): Promise<NodeInit
                 'size=40GiB',
                 'size.state=80GiB',
               ]);
-              if (!diskRes.ok) return diskRes;
+              if (!diskRes.ok) return { ...diskRes, needsRollback: true };
 
-              return runCmd('incus', ['start', node]);
+              const startRes = await runCmd('incus', ['start', node]);
+              if (!startRes.ok) return { ...startRes, needsRollback: true };
+              return startRes;
             },
             rollback: async () => {
               const res = await runCmd('incus', ['delete', '-f', node]);
@@ -381,7 +384,7 @@ export async function runNodeInit(options: NodeInitRunOptions): Promise<NodeInit
     });
 
     const sshHardeningCmd =
-      "apt-get update && apt-get install -y openssh-server git gh jq curl build-essential ca-certificates gnupg unzip && printf 'PasswordAuthentication no\\nKbdInteractiveAuthentication no\\nPermitRootLogin no\\nPubkeyAuthentication yes\\n' > /etc/ssh/sshd_config.d/99-kraal.conf && systemctl reload ssh || systemctl reload sshd";
+      "apt-get update && apt-get install -y openssh-server git gh jq curl build-essential ca-certificates gnupg unzip && printf 'PasswordAuthentication no\\nKbdInteractiveAuthentication no\\nPermitRootLogin no\\nPubkeyAuthentication yes\\n' > /etc/ssh/sshd_config.d/99-kraal.conf && (systemctl reload ssh || systemctl reload sshd)";
     executableSteps.push({
       step: {
         id: 'ssh-hardening',
@@ -520,23 +523,21 @@ export async function runNodeInit(options: NodeInitRunOptions): Promise<NodeInit
     });
   } else {
     // Native Linux host provisioning (no Incus VM creation or cloud-init steps).
+    const nativeVerifyCmd =
+      "id kraal && ! id -Gn kraal | grep -Eq '\\b(sudo|wheel|docker|incus-admin|lxd|disk|libvirt)\\b' && test -f /etc/ssh/sshd_config.d/99-kraal.conf";
     executableSteps.push({
       step: {
         id: 'verify-two-user-layout',
         description:
           'Verify two-user least-privilege layout (kraal unprivileged without sudo/docker, kraal-admin sudo) and hardened key-only SSH',
         status: 'planned',
-        command: `ssh ${node} "id kraal && ! id -Gn kraal | grep -Eq '\\\\b(sudo|wheel|docker|incus-admin|lxd|disk|libvirt)\\\\b' && test -f /etc/ssh/sshd_config.d/99-kraal.conf"`,
+        command: `ssh ${node} "${nativeVerifyCmd}"`,
         details: [
           'Native node mode: skips Incus VM creation and cloud-init.',
           'Verifies kraal has no root-equivalent groups and key-only SSH hardening is present.',
         ],
       },
-      execute: () =>
-        runCmd('ssh', [
-          node,
-          "id kraal && ! id -Gn kraal | grep -Eq '\\b(sudo|wheel|docker|incus-admin|lxd|disk|libvirt)\\b'",
-        ]),
+      execute: () => runCmd('ssh', [node, nativeVerifyCmd]),
     });
 
     const nativeUnlockCmd = "usermod -p '*' kraal && usermod -p '*' kraal-admin";
@@ -712,6 +713,10 @@ export async function runNodeInit(options: NodeInitRunOptions): Promise<NodeInit
       entry.step.status = 'failed';
       const detail = sanitizeNodeInitText(res.error ?? 'step failed');
       entry.step.details = [...(entry.step.details ?? []), `Failed: ${detail}`];
+
+      if (res.needsRollback && entry.rollback) {
+        appliedEntries.push(entry);
+      }
 
       for (let j = i + 1; j < executableSteps.length; j += 1) {
         const remaining = executableSteps[j]!;

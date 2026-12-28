@@ -103,6 +103,12 @@ describe('node init (E4-06, E4-07, E4-08)', () => {
       'register-node',
     ]);
 
+    // ssh-hardening groups reload fallback so apt-get / config failures are never swallowed
+    const sshHardeningStep = result.steps.find((s) => s.id === 'ssh-hardening')!;
+    expect(sshHardeningStep.command).toContain(
+      '&& (systemctl reload ssh || systemctl reload sshd)',
+    );
+
     // D-W2-3: usermod -p '*' MUST precede hc registration / SSH bootstrap
     const unlockStep = result.steps.find((s) => s.id === 'unlock-shadow-for-pubkey')!;
     expect(unlockStep.command).toContain("usermod -p '*' kraal");
@@ -191,7 +197,7 @@ describe('node init (E4-06, E4-07, E4-08)', () => {
     );
   });
 
-  it('rejects invalid node names with exit code 2 and 0 mutations (E4-08)', async () => {
+  it('rejects invalid node names with exit code 2, 0 mutations, sanitized target, and empty operatorInstructions (E4-08)', async () => {
     const invalidNames = [
       '',
       'node 1',
@@ -212,7 +218,12 @@ describe('node init (E4-06, E4-07, E4-08)', () => {
       expect(result.ok).toBe(false);
       expect(result.error?.code).toBe('INVALID_NODE_NAME');
       expect(exitCodeForNodeInit(result)).toBe(2);
+      expect(result.operatorInstructions).toEqual([]);
       expect(calls).toHaveLength(0);
+
+      const serialized = formatNodeInitJson(result) + formatNodeInitHuman(result);
+      expect(serialized).not.toContain('192.168.1.10');
+      expect(serialized).not.toContain('hc exec --on');
     }
   });
 
@@ -304,5 +315,74 @@ describe('node init (E4-06, E4-07, E4-08)', () => {
     expect(output).not.toContain('/home/bob');
     expect(output).not.toContain('192.168.55.9');
     expect(output).not.toContain('github_pat_1234567890abcdef');
+  });
+
+  it('aligns native verify-two-user-layout plan and apply commands including 99-kraal.conf check', async () => {
+    const { runner, calls } = createMockRunner();
+    const result = await runNodeInit({
+      node: 'native-box-2',
+      type: 'native',
+      apply: true,
+      nodesFile,
+      runner,
+    });
+
+    expect(result.ok).toBe(true);
+    const verifyStep = result.steps.find((s) => s.id === 'verify-two-user-layout')!;
+    expect(verifyStep.command).toContain('test -f /etc/ssh/sshd_config.d/99-kraal.conf');
+
+    const sshVerifyCall = calls.find(
+      (c) => c.command === 'ssh' && c.args[0] === 'native-box-2' && c.args[1]?.includes('id kraal'),
+    );
+    expect(sshVerifyCall).toBeDefined();
+    expect(sshVerifyCall?.args[1]).toContain('test -f /etc/ssh/sshd_config.d/99-kraal.conf');
+    expect(verifyStep.command).toBe(`ssh native-box-2 "${sshVerifyCall?.args[1]}"`);
+  });
+
+  it('rolls back a partially created Incus VM when device override or start fails inside incus-vm-create', async () => {
+    const { runner: r1, calls: c1 } = createMockRunner({
+      'incus config device override partial-vm-1 root size=40GiB size.state=80GiB': {
+        stdout: '',
+        stderr: 'Error: insufficient pool space',
+        exitCode: 1,
+      },
+    });
+    const res1 = await runNodeInit({
+      node: 'partial-vm-1',
+      type: 'incus',
+      apply: true,
+      nodesFile,
+      runner: r1,
+    });
+    expect(res1.ok).toBe(false);
+    expect(res1.steps.find((s) => s.id === 'incus-vm-create')?.status).toBe('failed');
+    expect(res1.rollback?.attempted).toBe(true);
+    expect(res1.rollback?.succeeded).toBe(true);
+    expect(res1.rollback?.commands).toEqual(['incus delete -f partial-vm-1']);
+    expect(
+      c1.some((c) => c.command === 'incus' && c.args.join(' ') === 'delete -f partial-vm-1'),
+    ).toBe(true);
+
+    const { runner: r2, calls: c2 } = createMockRunner({
+      'incus start partial-vm-2': {
+        stdout: '',
+        stderr: 'Error: KVM busy',
+        exitCode: 1,
+      },
+    });
+    const res2 = await runNodeInit({
+      node: 'partial-vm-2',
+      type: 'incus',
+      apply: true,
+      nodesFile,
+      runner: r2,
+    });
+    expect(res2.ok).toBe(false);
+    expect(res2.rollback?.attempted).toBe(true);
+    expect(res2.rollback?.succeeded).toBe(true);
+    expect(res2.rollback?.commands).toEqual(['incus delete -f partial-vm-2']);
+    expect(
+      c2.some((c) => c.command === 'incus' && c.args.join(' ') === 'delete -f partial-vm-2'),
+    ).toBe(true);
   });
 });
