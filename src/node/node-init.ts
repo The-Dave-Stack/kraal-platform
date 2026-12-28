@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto';
-import { mkdir, rename, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 
 import { assertValidNodeName } from '../hc/runner.js';
@@ -25,11 +26,25 @@ import {
 } from './registry.js';
 import type { NodeRegistry } from './registry.js';
 
+export const NODE_INIT_TIMEOUTS = {
+  probe: 30_000,
+  incusInit: 900_000,
+  incusStart: 120_000,
+  cloudInitWait: 600_000,
+  sshHardening: 600_000,
+  toolchain: 600_000,
+  hcMachineAdd: 300_000,
+  rollback: 60_000,
+} as const;
+
 export interface NodeInitRunOptions {
   node: string;
   type?: NodeInitType;
   apply?: boolean;
   nodesFile?: string;
+  target?: string;
+  via?: string;
+  sshPubkey?: string;
   env?: NodeJS.ProcessEnv;
   homeDir?: string;
   runner?: LocalCommandRunner;
@@ -49,6 +64,206 @@ interface ExecutableNodeInitStep {
   rollback?: () => Promise<{ ok: boolean; command: string; error?: string }>;
 }
 
+interface ExistingNodeState {
+  sshHardened: boolean;
+  shadowUnlocked: boolean;
+  sysctlConfigured: boolean;
+  lingerEnabled: boolean;
+  toolchainInstalled: boolean;
+}
+
+const DEFAULT_EXISTING_NODE_STATE: ExistingNodeState = {
+  sshHardened: false,
+  shadowUnlocked: false,
+  sysctlConfigured: false,
+  lingerEnabled: false,
+  toolchainInstalled: false,
+};
+
+const SSH_PUBKEY_LINE_PATTERN =
+  /^(?:ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp256|ecdsa-sha2-nistp384|ecdsa-sha2-nistp521|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)\s+[A-Za-z0-9+/=]{16,}(?:\s+[^\r\n]*)?$/;
+
+const NODE_STATE_PROBE_SCRIPT = [
+  'if [ -f /etc/ssh/sshd_config.d/99-kraal.conf ] \\',
+  "  && grep -Eq '^[[:space:]]*PasswordAuthentication[[:space:]]+no\\b' /etc/ssh/sshd_config.d/99-kraal.conf \\",
+  "  && grep -Eq '^[[:space:]]*KbdInteractiveAuthentication[[:space:]]+no\\b' /etc/ssh/sshd_config.d/99-kraal.conf \\",
+  "  && grep -Eq '^[[:space:]]*PermitRootLogin[[:space:]]+no\\b' /etc/ssh/sshd_config.d/99-kraal.conf \\",
+  "  && grep -Eq '^[[:space:]]*PubkeyAuthentication[[:space:]]+yes\\b' /etc/ssh/sshd_config.d/99-kraal.conf; then",
+  '  echo "SSH_HARDENED=1"',
+  'fi',
+  'KRAAL_PW=$(getent shadow kraal 2>/dev/null | cut -d: -f2)',
+  'ADMIN_PW=$(getent shadow kraal-admin 2>/dev/null | cut -d: -f2)',
+  'if [ -n "$KRAAL_PW" ] && [ "$KRAAL_PW" != "!" ] && [ "$KRAAL_PW" != "!!" ] \\',
+  '  && [ -n "$ADMIN_PW" ] && [ "$ADMIN_PW" != "!" ] && [ "$ADMIN_PW" != "!!" ]; then',
+  '  echo "SHADOW_UNLOCKED=1"',
+  'fi',
+  'if [ -f /etc/sysctl.d/99-kraal-userns.conf ] \\',
+  "  && grep -Eq '^[[:space:]]*kernel\\.apparmor_restrict_unprivileged_userns[[:space:]]*=[[:space:]]*1\\b' /etc/sysctl.d/99-kraal-userns.conf; then",
+  '  echo "SYSCTL_OK=1"',
+  'fi',
+  'LINGER_VAL=$(loginctl show-user kraal -p Linger 2>/dev/null || true)',
+  "if printf '%s\\n' \"$LINGER_VAL\" | grep -Eq '^(Linger=)?yes$'; then",
+  '  echo "LINGER=yes"',
+  'fi',
+  "NODE_VER=$(su - kraal -c '~/.local/bin/node -v' 2>/dev/null || ~/.local/bin/node -v 2>/dev/null || true)",
+  "NODE_MAJOR=$(printf '%s' \"$NODE_VER\" | sed -n 's/^v\\([0-9][0-9]*\\).*/\\1/p')",
+  'if [ -n "$NODE_MAJOR" ] && [ "$NODE_MAJOR" -ge 26 ] 2>/dev/null; then',
+  '  echo "TOOLCHAIN_OK=1"',
+  'fi',
+].join('\n');
+
+function parseExistingNodeState(stdout: string): ExistingNodeState {
+  return {
+    sshHardened: /^SSH_HARDENED=1$/m.test(stdout),
+    shadowUnlocked: /^SHADOW_UNLOCKED=1$/m.test(stdout),
+    sysctlConfigured: /^SYSCTL_OK=1$/m.test(stdout),
+    lingerEnabled: /^LINGER=yes$/m.test(stdout),
+    toolchainInstalled: /^TOOLCHAIN_OK=1$/m.test(stdout),
+  };
+}
+
+export function validateSshPublicKeyContent(
+  content: string,
+):
+  | { ok: true; publicKey: string }
+  | { ok: false; code: 'PRIVATE_KEY_REJECTED' | 'INVALID_SSH_PUBKEY'; message: string } {
+  if (/PRIVATE KEY/i.test(content)) {
+    return {
+      ok: false,
+      code: 'PRIVATE_KEY_REJECTED',
+      message:
+        'Refusing to inject SSH private key material into cloud-init. Pass a public key (.pub) file via --ssh-pubkey.',
+    };
+  }
+  const firstKeyLine = content
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .find((line) => line.length > 0 && !line.startsWith('#'));
+
+  if (!firstKeyLine || !SSH_PUBKEY_LINE_PATTERN.test(firstKeyLine)) {
+    return {
+      ok: false,
+      code: 'INVALID_SSH_PUBKEY',
+      message:
+        'SSH public key file does not contain a valid OpenSSH public key line (expected ssh-ed25519, ssh-rsa, ecdsa-sha2-*, or sk-*).',
+    };
+  }
+  return { ok: true, publicKey: firstKeyLine };
+}
+
+async function resolveSshPublicKey(options: {
+  sshPubkey?: string;
+  homeDir?: string;
+  env?: NodeJS.ProcessEnv;
+}): Promise<
+  | { ok: true; publicKey: string | null }
+  | { ok: false; code: 'PRIVATE_KEY_REJECTED' | 'INVALID_SSH_PUBKEY'; message: string }
+> {
+  if (options.sshPubkey !== undefined) {
+    let raw: string;
+    try {
+      raw = await readFile(options.sshPubkey, 'utf8');
+    } catch {
+      return {
+        ok: false,
+        code: 'INVALID_SSH_PUBKEY',
+        message: 'Unable to read SSH public key file specified by --ssh-pubkey.',
+      };
+    }
+    return validateSshPublicKeyContent(raw);
+  }
+
+  const home = options.homeDir ?? options.env?.['HOME'] ?? homedir();
+  const candidates = [
+    join(home, '.ssh', 'id_ed25519_kraal.pub'),
+    join(home, '.ssh', 'id_ed25519.pub'),
+  ];
+  for (const candidate of candidates) {
+    let raw: string;
+    try {
+      raw = await readFile(candidate, 'utf8');
+    } catch {
+      continue;
+    }
+    const validated = validateSshPublicKeyContent(raw);
+    if (!validated.ok) {
+      return validated;
+    }
+    return validated;
+  }
+
+  return { ok: true, publicKey: null };
+}
+
+export function buildHcMachineAddArgs(options: {
+  node: string;
+  target?: string;
+  via?: string;
+}): string[] {
+  if (options.via !== undefined && options.via.trim().length > 0) {
+    return ['machine', 'add', '--name', options.node, '--via', options.via.trim(), '--install'];
+  }
+  const target =
+    options.target !== undefined && options.target.trim().length > 0
+      ? options.target.trim()
+      : options.node;
+  return ['machine', 'add', '--name', options.node, '--install', target];
+}
+
+export function extractIncusVmIpv4(incusListJson: string, node: string): string | null {
+  const trimmed = incusListJson.trim();
+  if (trimmed.length === 0) {
+    return null;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(parsed)) {
+    return null;
+  }
+  const instance = parsed.find(
+    (entry): entry is { name?: unknown; state?: { network?: Record<string, unknown> } } =>
+      typeof entry === 'object' && entry !== null && (entry as { name?: unknown }).name === node,
+  );
+  const network = instance?.state?.network;
+  if (!network || typeof network !== 'object') {
+    return null;
+  }
+
+  const ifaceNames = Object.keys(network).sort((a, b) => {
+    if (a === 'eth0') return -1;
+    if (b === 'eth0') return 1;
+    return a.localeCompare(b);
+  });
+
+  for (const ifaceName of ifaceNames) {
+    if (ifaceName === 'lo') {
+      continue;
+    }
+    const iface = network[ifaceName] as {
+      addresses?: Array<{ family?: unknown; address?: unknown; scope?: unknown }>;
+    };
+    if (!Array.isArray(iface?.addresses)) {
+      continue;
+    }
+    for (const addr of iface.addresses) {
+      if (
+        addr?.family === 'inet' &&
+        typeof addr.address === 'string' &&
+        addr.address.length > 0 &&
+        !addr.address.startsWith('127.') &&
+        (addr.scope === undefined || addr.scope === 'global')
+      ) {
+        return addr.address;
+      }
+    }
+  }
+  return null;
+}
+
 function buildOperatorInstructions(node: string): string[] {
   return [
     'Zero secrets, tokens, or private keys were copied to the node. Authenticate directly on the node:',
@@ -59,7 +274,7 @@ function buildOperatorInstructions(node: string): string[] {
   ];
 }
 
-function buildCloudInitUserData(node: string): string {
+export function buildCloudInitUserData(node: string, sshPublicKey: string): string {
   return [
     '#cloud-config',
     `hostname: ${node}`,
@@ -69,11 +284,15 @@ function buildCloudInitUserData(node: string): string {
     '  - name: kraal',
     '    shell: /bin/bash',
     '    lock_passwd: true',
+    '    ssh_authorized_keys:',
+    `      - ${sshPublicKey}`,
     '  - name: kraal-admin',
     '    shell: /bin/bash',
     '    groups: [sudo]',
     '    sudo: ALL=(ALL) NOPASSWD:ALL',
     '    lock_passwd: true',
+    '    ssh_authorized_keys:',
+    `      - ${sshPublicKey}`,
   ].join('\n');
 }
 
@@ -147,7 +366,12 @@ function buildErrorResult(
     .reverse();
 
   const suppressInstructions =
-    error.code === 'INVALID_NODE_NAME' || error.code === 'INVALID_NODE_TYPE';
+    error.code === 'INVALID_NODE_NAME' ||
+    error.code === 'INVALID_NODE_TYPE' ||
+    error.code === 'INVALID_ARGUMENTS' ||
+    error.code === 'PRIVATE_KEY_REJECTED' ||
+    error.code === 'INVALID_SSH_PUBKEY' ||
+    error.code === 'MISSING_SSH_PUBKEY';
   return {
     ok: false,
     schemaVersion: LIFECYCLE_SCHEMA_VERSION,
@@ -202,6 +426,22 @@ export async function runNodeInit(options: NodeInitRunOptions): Promise<NodeInit
     );
   }
 
+  const trimmedTarget = options.target?.trim();
+  const trimmedVia = options.via?.trim();
+  if (trimmedTarget && trimmedVia) {
+    return buildErrorResult(
+      options.node,
+      nodeType,
+      mode,
+      [],
+      {
+        code: 'INVALID_ARGUMENTS',
+        message: 'Options --target and --via are mutually exclusive; specify only one.',
+      },
+      warnings,
+    );
+  }
+
   const node = options.node;
   const runner = options.runner ?? defaultLocalCommandRunner;
 
@@ -233,7 +473,6 @@ export async function runNodeInit(options: NodeInitRunOptions): Promise<NodeInit
 
   const alreadyInRegistry = existingRegistry.nodes.some((entry) => entry.name === node);
 
-  // Check if node is already registered in hc (best-effort read-only check).
   let alreadyInHc = false;
   if (options.hc) {
     try {
@@ -245,7 +484,9 @@ export async function runNodeInit(options: NodeInitRunOptions): Promise<NodeInit
       // Treat unreachable hc as unregistered during planning.
     }
   } else {
-    const machineLs = await runner('hc', ['machine', 'ls', '--json']);
+    const machineLs = await runner('hc', ['machine', 'ls', '--json'], {
+      timeoutMs: NODE_INIT_TIMEOUTS.probe,
+    });
     if (machineLs.exitCode === 0) {
       alreadyInHc = parseHcRegisteredNodes(machineLs.stdout).has(node);
     }
@@ -256,8 +497,9 @@ export async function runNodeInit(options: NodeInitRunOptions): Promise<NodeInit
   const runCmd = async (
     command: string,
     args: readonly string[],
+    timeoutMs: number = NODE_INIT_TIMEOUTS.probe,
   ): Promise<{ ok: boolean; error?: string }> => {
-    const res = await runner(command, args);
+    const res = await runner(command, args, { timeoutMs });
     if (res.exitCode === 0) {
       return { ok: true };
     }
@@ -267,8 +509,31 @@ export async function runNodeInit(options: NodeInitRunOptions): Promise<NodeInit
     };
   };
 
+  let existingState: ExistingNodeState = { ...DEFAULT_EXISTING_NODE_STATE };
+
   if (nodeType === 'incus') {
-    const incusCheck = await runner('incus', ['--version']);
+    const pubkeyResolution = await resolveSshPublicKey({
+      ...(options.sshPubkey !== undefined ? { sshPubkey: options.sshPubkey } : {}),
+      ...(options.homeDir !== undefined ? { homeDir: options.homeDir } : {}),
+      ...(options.env !== undefined ? { env: options.env } : {}),
+    });
+    if (!pubkeyResolution.ok) {
+      return buildErrorResult(
+        node,
+        nodeType,
+        mode,
+        [],
+        {
+          code: pubkeyResolution.code,
+          message: pubkeyResolution.message,
+        },
+        warnings,
+      );
+    }
+
+    const incusCheck = await runner('incus', ['--version'], {
+      timeoutMs: NODE_INIT_TIMEOUTS.probe,
+    });
     if (mode === 'apply' && incusCheck.exitCode !== 0) {
       return buildErrorResult(
         node,
@@ -286,7 +551,9 @@ export async function runNodeInit(options: NodeInitRunOptions): Promise<NodeInit
 
     let vmExists = false;
     if (incusCheck.exitCode === 0) {
-      const vmInfo = await runner('incus', ['info', node]);
+      const vmInfo = await runner('incus', ['info', node], {
+        timeoutMs: NODE_INIT_TIMEOUTS.probe,
+      });
       vmExists = vmInfo.exitCode === 0;
     } else {
       warnings.push(
@@ -294,7 +561,41 @@ export async function runNodeInit(options: NodeInitRunOptions): Promise<NodeInit
       );
     }
 
-    const userData = buildCloudInitUserData(node);
+    if (!vmExists && pubkeyResolution.publicKey === null) {
+      if (mode === 'apply') {
+        return buildErrorResult(
+          node,
+          nodeType,
+          mode,
+          [],
+          {
+            code: 'MISSING_SSH_PUBKEY',
+            message:
+              'No SSH public key found for cloud-init. Pass --ssh-pubkey <path-to-.pub> or create ~/.ssh/id_ed25519_kraal.pub (or ~/.ssh/id_ed25519.pub).',
+          },
+          warnings,
+        );
+      }
+      warnings.push(
+        'No SSH public key found at ~/.ssh/id_ed25519_kraal.pub or ~/.ssh/id_ed25519.pub; pass --ssh-pubkey <path> before running --apply.',
+      );
+    }
+
+    if (vmExists) {
+      const stateProbe = await runner(
+        'incus',
+        ['exec', node, '--', 'sh', '-c', NODE_STATE_PROBE_SCRIPT],
+        { timeoutMs: NODE_INIT_TIMEOUTS.probe },
+      );
+      if (stateProbe.exitCode === 0) {
+        existingState = parseExistingNodeState(stateProbe.stdout);
+      }
+    }
+
+    const userData = buildCloudInitUserData(
+      node,
+      pubkeyResolution.publicKey ?? '<OPERATOR_SSH_PUBLIC_KEY>',
+    );
     executableSteps.push({
       step: {
         id: 'incus-vm-create',
@@ -302,11 +603,11 @@ export async function runNodeInit(options: NodeInitRunOptions): Promise<NodeInit
           'Create and start Ubuntu 24.04 Incus VM with two-user least-privilege cloud-init (kraal unprivileged, kraal-admin sudo)',
         status: vmExists ? 'already_satisfied' : 'planned',
         command: `incus init images:ubuntu/24.04/cloud ${node} --vm -c limits.cpu=4 -c limits.memory=6GiB && incus config device override ${node} root size=40GiB size.state=80GiB && incus start ${node}`,
-        rollbackCommand: `incus delete -f ${node}`,
+        ...(vmExists ? {} : { rollbackCommand: `incus delete -f ${node}` }),
         details: vmExists
           ? [`Incus VM "${node}" already exists.`]
           : [
-              'Provisions unprivileged "kraal" user (no sudo, no docker) and "kraal-admin" operator user (with sudo).',
+              'Provisions unprivileged "kraal" user (no sudo, no docker) and "kraal-admin" operator user (with sudo) with SSH public key injection.',
               'Sets root disk size=40GiB and size.state=80GiB (2x size for Btrfs VM safety).',
             ],
       },
@@ -314,37 +615,53 @@ export async function runNodeInit(options: NodeInitRunOptions): Promise<NodeInit
         ? {}
         : {
             execute: async () => {
-              const initRes = await runCmd('incus', [
-                'init',
-                'images:ubuntu/24.04/cloud',
-                node,
-                '--vm',
-                '-c',
-                'limits.cpu=4',
-                '-c',
-                'limits.memory=6GiB',
-                '-c',
-                `cloud-init.user-data=${userData}`,
-              ]);
-              if (!initRes.ok) return initRes;
+              const initRes = await runCmd(
+                'incus',
+                [
+                  'init',
+                  'images:ubuntu/24.04/cloud',
+                  node,
+                  '--vm',
+                  '-c',
+                  'limits.cpu=4',
+                  '-c',
+                  'limits.memory=6GiB',
+                  '-c',
+                  `cloud-init.user-data=${userData}`,
+                ],
+                NODE_INIT_TIMEOUTS.incusInit,
+              );
+              if (!initRes.ok) {
+                const orphanProbe = await runner('incus', ['info', node], {
+                  timeoutMs: NODE_INIT_TIMEOUTS.probe,
+                });
+                if (orphanProbe.exitCode === 0) {
+                  return { ...initRes, needsRollback: true };
+                }
+                return initRes;
+              }
 
-              const diskRes = await runCmd('incus', [
-                'config',
-                'device',
-                'override',
-                node,
-                'root',
-                'size=40GiB',
-                'size.state=80GiB',
-              ]);
+              const diskRes = await runCmd(
+                'incus',
+                ['config', 'device', 'override', node, 'root', 'size=40GiB', 'size.state=80GiB'],
+                NODE_INIT_TIMEOUTS.probe,
+              );
               if (!diskRes.ok) return { ...diskRes, needsRollback: true };
 
-              const startRes = await runCmd('incus', ['start', node]);
+              const startRes = await runCmd(
+                'incus',
+                ['start', node],
+                NODE_INIT_TIMEOUTS.incusStart,
+              );
               if (!startRes.ok) return { ...startRes, needsRollback: true };
               return startRes;
             },
             rollback: async () => {
-              const res = await runCmd('incus', ['delete', '-f', node]);
+              const res = await runCmd(
+                'incus',
+                ['delete', '-f', node],
+                NODE_INIT_TIMEOUTS.rollback,
+              );
               return {
                 ok: res.ok,
                 command: `incus delete -f ${node}`,
@@ -367,7 +684,12 @@ export async function runNodeInit(options: NodeInitRunOptions): Promise<NodeInit
       ...(vmExists
         ? {}
         : {
-            execute: () => runCmd('incus', ['exec', node, '--', 'cloud-init', 'status', '--wait']),
+            execute: () =>
+              runCmd(
+                'incus',
+                ['exec', node, '--', 'cloud-init', 'status', '--wait'],
+                NODE_INIT_TIMEOUTS.cloudInitWait,
+              ),
           }),
     });
 
@@ -378,29 +700,41 @@ export async function runNodeInit(options: NodeInitRunOptions): Promise<NodeInit
         id: 'ssh-hardening',
         description:
           'Install base packages and write hardened key-only SSH config (/etc/ssh/sshd_config.d/99-kraal.conf)',
-        status: 'planned',
+        status: existingState.sshHardened ? 'already_satisfied' : 'planned',
         command: `incus exec ${node} -- sh -c "${sshHardeningCmd}"`,
-        rollbackCommand: `incus exec ${node} -- rm -f /etc/ssh/sshd_config.d/99-kraal.conf`,
-        details: [
-          'Enforces PasswordAuthentication no, KbdInteractiveAuthentication no, PermitRootLogin no, PubkeyAuthentication yes.',
-        ],
+        ...(existingState.sshHardened
+          ? {}
+          : {
+              rollbackCommand: `incus exec ${node} -- rm -f /etc/ssh/sshd_config.d/99-kraal.conf`,
+            }),
+        details: existingState.sshHardened
+          ? ['/etc/ssh/sshd_config.d/99-kraal.conf already contains required hardening directives.']
+          : [
+              'Enforces PasswordAuthentication no, KbdInteractiveAuthentication no, PermitRootLogin no, PubkeyAuthentication yes.',
+            ],
       },
-      execute: () => runCmd('incus', ['exec', node, '--', 'sh', '-c', sshHardeningCmd]),
-      rollback: async () => {
-        const res = await runCmd('incus', [
-          'exec',
-          node,
-          '--',
-          'rm',
-          '-f',
-          '/etc/ssh/sshd_config.d/99-kraal.conf',
-        ]);
-        return {
-          ok: res.ok,
-          command: `incus exec ${node} -- rm -f /etc/ssh/sshd_config.d/99-kraal.conf`,
-          ...(res.error ? { error: res.error } : {}),
-        };
-      },
+      ...(existingState.sshHardened
+        ? {}
+        : {
+            execute: () =>
+              runCmd(
+                'incus',
+                ['exec', node, '--', 'sh', '-c', sshHardeningCmd],
+                NODE_INIT_TIMEOUTS.sshHardening,
+              ),
+            rollback: async () => {
+              const res = await runCmd(
+                'incus',
+                ['exec', node, '--', 'rm', '-f', '/etc/ssh/sshd_config.d/99-kraal.conf'],
+                NODE_INIT_TIMEOUTS.rollback,
+              );
+              return {
+                ok: res.ok,
+                command: `incus exec ${node} -- rm -f /etc/ssh/sshd_config.d/99-kraal.conf`,
+                ...(res.error ? { error: res.error } : {}),
+              };
+            },
+          }),
     });
 
     // Must run BEFORE SSH bootstrap / hc registration so cloud-init's lock_passwd: true ('!') does not block pubkey SSH.
@@ -410,30 +744,49 @@ export async function runNodeInit(options: NodeInitRunOptions): Promise<NodeInit
         id: 'unlock-shadow-for-pubkey',
         description:
           "Set shadow password field to '*' for kraal and kraal-admin before SSH bootstrap (prevents cloud-init '!' pubkey lockout)",
-        status: 'planned',
+        status: existingState.shadowUnlocked ? 'already_satisfied' : 'planned',
         command: `incus exec ${node} -- sh -c "${unlockShadowCmd}"`,
-        rollbackCommand: `incus exec ${node} -- sh -c "usermod -p '!' kraal && usermod -p '!' kraal-admin"`,
-        details: [
-          "Runs usermod -p '*' kraal and usermod -p '*' kraal-admin before SSH/hc bootstrap.",
-          'Password authentication remains disabled while public-key authentication succeeds.',
-        ],
+        ...(existingState.shadowUnlocked
+          ? {}
+          : {
+              rollbackCommand: `incus exec ${node} -- sh -c "usermod -p '!' kraal && usermod -p '!' kraal-admin"`,
+            }),
+        details: existingState.shadowUnlocked
+          ? ["Shadow entries for kraal and kraal-admin are already unlocked (not '!')."]
+          : [
+              "Runs usermod -p '*' kraal and usermod -p '*' kraal-admin before SSH/hc bootstrap.",
+              'Password authentication remains disabled while public-key authentication succeeds.',
+            ],
       },
-      execute: () => runCmd('incus', ['exec', node, '--', 'sh', '-c', unlockShadowCmd]),
-      rollback: async () => {
-        const res = await runCmd('incus', [
-          'exec',
-          node,
-          '--',
-          'sh',
-          '-c',
-          "usermod -p '!' kraal && usermod -p '!' kraal-admin",
-        ]);
-        return {
-          ok: res.ok,
-          command: `incus exec ${node} -- sh -c "usermod -p '!' kraal && usermod -p '!' kraal-admin"`,
-          ...(res.error ? { error: res.error } : {}),
-        };
-      },
+      ...(existingState.shadowUnlocked
+        ? {}
+        : {
+            execute: () =>
+              runCmd(
+                'incus',
+                ['exec', node, '--', 'sh', '-c', unlockShadowCmd],
+                NODE_INIT_TIMEOUTS.probe,
+              ),
+            rollback: async () => {
+              const res = await runCmd(
+                'incus',
+                [
+                  'exec',
+                  node,
+                  '--',
+                  'sh',
+                  '-c',
+                  "usermod -p '!' kraal && usermod -p '!' kraal-admin",
+                ],
+                NODE_INIT_TIMEOUTS.rollback,
+              );
+              return {
+                ok: res.ok,
+                command: `incus exec ${node} -- sh -c "usermod -p '!' kraal && usermod -p '!' kraal-admin"`,
+                ...(res.error ? { error: res.error } : {}),
+              };
+            },
+          }),
     });
 
     const sysctlCmd =
@@ -443,27 +796,46 @@ export async function runNodeInit(options: NodeInitRunOptions): Promise<NodeInit
         id: 'apparmor-userns-sysctl',
         description:
           'Persist kernel.apparmor_restrict_unprivileged_userns = 1 in /etc/sysctl.d/99-kraal-userns.conf',
-        status: 'planned',
+        status: existingState.sysctlConfigured ? 'already_satisfied' : 'planned',
         command: `incus exec ${node} -- sh -c "${sysctlCmd}"`,
-        rollbackCommand: `incus exec ${node} -- sh -c "rm -f /etc/sysctl.d/99-kraal-userns.conf && sysctl --system"`,
-        details: ['Keeps local hc Unix socket reachable for harness sessions inside the VM.'],
+        ...(existingState.sysctlConfigured
+          ? {}
+          : {
+              rollbackCommand: `incus exec ${node} -- sh -c "rm -f /etc/sysctl.d/99-kraal-userns.conf && sysctl --system"`,
+            }),
+        details: existingState.sysctlConfigured
+          ? ['/etc/sysctl.d/99-kraal-userns.conf is already configured.']
+          : ['Keeps local hc Unix socket reachable for harness sessions inside the VM.'],
       },
-      execute: () => runCmd('incus', ['exec', node, '--', 'sh', '-c', sysctlCmd]),
-      rollback: async () => {
-        const res = await runCmd('incus', [
-          'exec',
-          node,
-          '--',
-          'sh',
-          '-c',
-          'rm -f /etc/sysctl.d/99-kraal-userns.conf && sysctl --system',
-        ]);
-        return {
-          ok: res.ok,
-          command: `incus exec ${node} -- sh -c "rm -f /etc/sysctl.d/99-kraal-userns.conf && sysctl --system"`,
-          ...(res.error ? { error: res.error } : {}),
-        };
-      },
+      ...(existingState.sysctlConfigured
+        ? {}
+        : {
+            execute: () =>
+              runCmd(
+                'incus',
+                ['exec', node, '--', 'sh', '-c', sysctlCmd],
+                NODE_INIT_TIMEOUTS.probe,
+              ),
+            rollback: async () => {
+              const res = await runCmd(
+                'incus',
+                [
+                  'exec',
+                  node,
+                  '--',
+                  'sh',
+                  '-c',
+                  'rm -f /etc/sysctl.d/99-kraal-userns.conf && sysctl --system',
+                ],
+                NODE_INIT_TIMEOUTS.rollback,
+              );
+              return {
+                ok: res.ok,
+                command: `incus exec ${node} -- sh -c "rm -f /etc/sysctl.d/99-kraal-userns.conf && sysctl --system"`,
+                ...(res.error ? { error: res.error } : {}),
+              };
+            },
+          }),
     });
 
     // Must run BEFORE first hc startup so hc binds under /run/user/<uid>/ instead of ~/.local/state/.
@@ -471,27 +843,37 @@ export async function runNodeInit(options: NodeInitRunOptions): Promise<NodeInit
       step: {
         id: 'enable-linger',
         description: 'Enable systemd user lingering for kraal before first hc startup',
-        status: 'planned',
+        status: existingState.lingerEnabled ? 'already_satisfied' : 'planned',
         command: `incus exec ${node} -- loginctl enable-linger kraal`,
-        rollbackCommand: `incus exec ${node} -- loginctl disable-linger kraal`,
-        details: ['Must run before hc machine add --install so hc binds under /run/user/<uid>/.'],
+        ...(existingState.lingerEnabled
+          ? {}
+          : { rollbackCommand: `incus exec ${node} -- loginctl disable-linger kraal` }),
+        details: existingState.lingerEnabled
+          ? ['Systemd user lingering is already enabled for kraal (Linger=yes).']
+          : ['Must run before hc machine add --install so hc binds under /run/user/<uid>/.'],
       },
-      execute: () => runCmd('incus', ['exec', node, '--', 'loginctl', 'enable-linger', 'kraal']),
-      rollback: async () => {
-        const res = await runCmd('incus', [
-          'exec',
-          node,
-          '--',
-          'loginctl',
-          'disable-linger',
-          'kraal',
-        ]);
-        return {
-          ok: res.ok,
-          command: `incus exec ${node} -- loginctl disable-linger kraal`,
-          ...(res.error ? { error: res.error } : {}),
-        };
-      },
+      ...(existingState.lingerEnabled
+        ? {}
+        : {
+            execute: () =>
+              runCmd(
+                'incus',
+                ['exec', node, '--', 'loginctl', 'enable-linger', 'kraal'],
+                NODE_INIT_TIMEOUTS.probe,
+              ),
+            rollback: async () => {
+              const res = await runCmd(
+                'incus',
+                ['exec', node, '--', 'loginctl', 'disable-linger', 'kraal'],
+                NODE_INIT_TIMEOUTS.rollback,
+              );
+              return {
+                ok: res.ok,
+                command: `incus exec ${node} -- loginctl disable-linger kraal`,
+                ...(res.error ? { error: res.error } : {}),
+              };
+            },
+          }),
     });
 
     const toolchainCmd =
@@ -501,16 +883,38 @@ export async function runNodeInit(options: NodeInitRunOptions): Promise<NodeInit
         id: 'toolchain-node26',
         description:
           'Install mise, Node 26 LTS, and pnpm as kraal and symlink shims into ~/.local/bin/',
-        status: 'planned',
+        status: existingState.toolchainInstalled ? 'already_satisfied' : 'planned',
         command: `incus exec ${node} -- su - kraal -c '${toolchainCmd}'`,
-        details: [
-          'Symlinks node, npm, npx, pnpm, pnpx, and corepack into ~/.local/bin/ for non-interactive hc exec PATH.',
-        ],
+        details: existingState.toolchainInstalled
+          ? ['Node >= 26 is already installed in ~/.local/bin for kraal.']
+          : [
+              'Symlinks node, npm, npx, pnpm, pnpx, and corepack into ~/.local/bin/ for non-interactive hc exec PATH.',
+            ],
       },
-      execute: () => runCmd('incus', ['exec', node, '--', 'su', '-', 'kraal', '-c', toolchainCmd]),
+      ...(existingState.toolchainInstalled
+        ? {}
+        : {
+            execute: () =>
+              runCmd(
+                'incus',
+                ['exec', node, '--', 'su', '-', 'kraal', '-c', toolchainCmd],
+                NODE_INIT_TIMEOUTS.toolchain,
+              ),
+          }),
     });
   } else {
     // Native Linux host provisioning (no Incus VM creation or cloud-init steps).
+    const nativeSshTarget = trimmedTarget || node;
+
+    if (mode === 'apply') {
+      const stateProbe = await runner('ssh', [nativeSshTarget, NODE_STATE_PROBE_SCRIPT], {
+        timeoutMs: NODE_INIT_TIMEOUTS.probe,
+      });
+      if (stateProbe.exitCode === 0) {
+        existingState = parseExistingNodeState(stateProbe.stdout);
+      }
+    }
+
     const nativeVerifyCmd =
       "id kraal && ! id -Gn kraal | grep -Eq '\\b(sudo|wheel|docker|incus-admin|lxd|disk|libvirt)\\b' && test -f /etc/ssh/sshd_config.d/99-kraal.conf";
     executableSteps.push({
@@ -519,13 +923,13 @@ export async function runNodeInit(options: NodeInitRunOptions): Promise<NodeInit
         description:
           'Verify two-user least-privilege layout (kraal unprivileged without sudo/docker, kraal-admin sudo) and hardened key-only SSH',
         status: 'planned',
-        command: `ssh ${node} "${nativeVerifyCmd}"`,
+        command: `ssh ${nativeSshTarget} "${nativeVerifyCmd}"`,
         details: [
           'Native node mode: skips Incus VM creation and cloud-init.',
           'Verifies kraal has no root-equivalent groups and key-only SSH hardening is present.',
         ],
       },
-      execute: () => runCmd('ssh', [node, nativeVerifyCmd]),
+      execute: () => runCmd('ssh', [nativeSshTarget, nativeVerifyCmd], NODE_INIT_TIMEOUTS.probe),
     });
 
     const nativeUnlockCmd = "usermod -p '*' kraal && usermod -p '*' kraal-admin";
@@ -534,43 +938,72 @@ export async function runNodeInit(options: NodeInitRunOptions): Promise<NodeInit
         id: 'unlock-shadow-for-pubkey',
         description:
           "Ensure shadow password field is '*' (not '!') for kraal and kraal-admin where applicable before SSH bootstrap",
-        status: 'planned',
-        command: `ssh ${node} "${nativeUnlockCmd}"`,
-        rollbackCommand: `ssh ${node} "usermod -p '!' kraal && usermod -p '!' kraal-admin"`,
-        details: ["Prevents locked-account ('!') rejections during public-key SSH authentication."],
+        status: existingState.shadowUnlocked ? 'already_satisfied' : 'planned',
+        command: `ssh ${nativeSshTarget} "${nativeUnlockCmd}"`,
+        ...(existingState.shadowUnlocked
+          ? {}
+          : {
+              rollbackCommand: `ssh ${nativeSshTarget} "usermod -p '!' kraal && usermod -p '!' kraal-admin"`,
+            }),
+        details: existingState.shadowUnlocked
+          ? ["Shadow entries for kraal and kraal-admin are already unlocked (not '!')."]
+          : ["Prevents locked-account ('!') rejections during public-key SSH authentication."],
       },
-      execute: () => runCmd('ssh', [node, nativeUnlockCmd]),
-      rollback: async () => {
-        const res = await runCmd('ssh', [
-          node,
-          "usermod -p '!' kraal && usermod -p '!' kraal-admin",
-        ]);
-        return {
-          ok: res.ok,
-          command: `ssh ${node} "usermod -p '!' kraal && usermod -p '!' kraal-admin"`,
-          ...(res.error ? { error: res.error } : {}),
-        };
-      },
+      ...(existingState.shadowUnlocked
+        ? {}
+        : {
+            execute: () =>
+              runCmd('ssh', [nativeSshTarget, nativeUnlockCmd], NODE_INIT_TIMEOUTS.probe),
+            rollback: async () => {
+              const res = await runCmd(
+                'ssh',
+                [nativeSshTarget, "usermod -p '!' kraal && usermod -p '!' kraal-admin"],
+                NODE_INIT_TIMEOUTS.rollback,
+              );
+              return {
+                ok: res.ok,
+                command: `ssh ${nativeSshTarget} "usermod -p '!' kraal && usermod -p '!' kraal-admin"`,
+                ...(res.error ? { error: res.error } : {}),
+              };
+            },
+          }),
     });
 
     executableSteps.push({
       step: {
         id: 'enable-linger',
         description: 'Enable systemd user lingering for kraal before first hc startup',
-        status: 'planned',
-        command: `ssh ${node} "loginctl enable-linger kraal"`,
-        rollbackCommand: `ssh ${node} "loginctl disable-linger kraal"`,
-        details: ['Must run before hc machine add --install so hc binds under /run/user/<uid>/.'],
+        status: existingState.lingerEnabled ? 'already_satisfied' : 'planned',
+        command: `ssh ${nativeSshTarget} "loginctl enable-linger kraal"`,
+        ...(existingState.lingerEnabled
+          ? {}
+          : { rollbackCommand: `ssh ${nativeSshTarget} "loginctl disable-linger kraal"` }),
+        details: existingState.lingerEnabled
+          ? ['Systemd user lingering is already enabled for kraal (Linger=yes).']
+          : ['Must run before hc machine add --install so hc binds under /run/user/<uid>/.'],
       },
-      execute: () => runCmd('ssh', [node, 'loginctl enable-linger kraal']),
-      rollback: async () => {
-        const res = await runCmd('ssh', [node, 'loginctl disable-linger kraal']);
-        return {
-          ok: res.ok,
-          command: `ssh ${node} "loginctl disable-linger kraal"`,
-          ...(res.error ? { error: res.error } : {}),
-        };
-      },
+      ...(existingState.lingerEnabled
+        ? {}
+        : {
+            execute: () =>
+              runCmd(
+                'ssh',
+                [nativeSshTarget, 'loginctl enable-linger kraal'],
+                NODE_INIT_TIMEOUTS.probe,
+              ),
+            rollback: async () => {
+              const res = await runCmd(
+                'ssh',
+                [nativeSshTarget, 'loginctl disable-linger kraal'],
+                NODE_INIT_TIMEOUTS.rollback,
+              );
+              return {
+                ok: res.ok,
+                command: `ssh ${nativeSshTarget} "loginctl disable-linger kraal"`,
+                ...(res.error ? { error: res.error } : {}),
+              };
+            },
+          }),
     });
 
     const nativeToolchainCmd =
@@ -579,24 +1012,40 @@ export async function runNodeInit(options: NodeInitRunOptions): Promise<NodeInit
       step: {
         id: 'toolchain-node26',
         description: 'Install mise, Node 26 LTS, and pnpm and symlink shims into ~/.local/bin/',
-        status: 'planned',
-        command: `ssh ${node} '${nativeToolchainCmd}'`,
-        details: [
-          'Symlinks node, npm, npx, pnpm, pnpx, and corepack into ~/.local/bin/ for non-interactive hc exec PATH.',
-        ],
+        status: existingState.toolchainInstalled ? 'already_satisfied' : 'planned',
+        command: `ssh ${nativeSshTarget} '${nativeToolchainCmd}'`,
+        details: existingState.toolchainInstalled
+          ? ['Node >= 26 is already installed in ~/.local/bin.']
+          : [
+              'Symlinks node, npm, npx, pnpm, pnpx, and corepack into ~/.local/bin/ for non-interactive hc exec PATH.',
+            ],
       },
-      execute: () => runCmd('ssh', [node, nativeToolchainCmd]),
+      ...(existingState.toolchainInstalled
+        ? {}
+        : {
+            execute: () =>
+              runCmd('ssh', [nativeSshTarget, nativeToolchainCmd], NODE_INIT_TIMEOUTS.toolchain),
+          }),
     });
   }
 
   // Register node with local herdr-core (hc) AFTER linger is enabled.
+  const plannedHcAddArgs = trimmedVia
+    ? buildHcMachineAddArgs({ node, via: trimmedVia })
+    : trimmedTarget
+      ? buildHcMachineAddArgs({ node, target: trimmedTarget })
+      : nodeType === 'incus'
+        ? buildHcMachineAddArgs({ node, target: 'kraal@<vm-ipv4>' })
+        : buildHcMachineAddArgs({ node, target: node });
+  const plannedHcAddCommand = redactSecrets(`hc ${plannedHcAddArgs.join(' ')}`);
+
   executableSteps.push({
     step: {
       id: 'hc-machine-register',
       description: `Register node "${node}" with local herdr-core (hc machine add --install)`,
       status: alreadyInHc ? 'already_satisfied' : 'planned',
-      command: `hc machine add --name ${node} --install`,
-      rollbackCommand: `hc machine rm ${node}`,
+      command: plannedHcAddCommand,
+      ...(alreadyInHc ? {} : { rollbackCommand: `hc machine rm ${node}` }),
       details: alreadyInHc
         ? [`Node "${node}" is already registered in local hc.`]
         : ['Installs and connects hc on the node over SSH stdio transport.'],
@@ -604,9 +1053,37 @@ export async function runNodeInit(options: NodeInitRunOptions): Promise<NodeInit
     ...(alreadyInHc
       ? {}
       : {
-          execute: () => runCmd('hc', ['machine', 'add', '--name', node, '--install']),
+          execute: async () => {
+            let hcArgs: string[];
+            if (trimmedVia) {
+              hcArgs = buildHcMachineAddArgs({ node, via: trimmedVia });
+            } else if (trimmedTarget) {
+              hcArgs = buildHcMachineAddArgs({ node, target: trimmedTarget });
+            } else if (nodeType === 'incus') {
+              const listRes = await runner('incus', ['list', node, '--format', 'json'], {
+                timeoutMs: NODE_INIT_TIMEOUTS.probe,
+              });
+              if (listRes.exitCode !== 0) {
+                return {
+                  ok: false,
+                  error: `Failed to discover IPv4 for Incus VM "${node}" via "incus list ${node} --format json". Pass --target <ssh-target> or --via <command>.`,
+                };
+              }
+              const vmIpv4 = extractIncusVmIpv4(listRes.stdout, node);
+              if (!vmIpv4) {
+                return {
+                  ok: false,
+                  error: `Unable to auto-discover IPv4 address for Incus VM "${node}". Pass --target <ssh-target> or --via <command>.`,
+                };
+              }
+              hcArgs = buildHcMachineAddArgs({ node, target: `kraal@${vmIpv4}` });
+            } else {
+              hcArgs = buildHcMachineAddArgs({ node, target: node });
+            }
+            return runCmd('hc', hcArgs, NODE_INIT_TIMEOUTS.hcMachineAdd);
+          },
           rollback: async () => {
-            const res = await runCmd('hc', ['machine', 'rm', node]);
+            const res = await runCmd('hc', ['machine', 'rm', node], NODE_INIT_TIMEOUTS.rollback);
             return {
               ok: res.ok,
               command: `hc machine rm ${node}`,
@@ -774,7 +1251,11 @@ export function exitCodeForNodeInit(result: NodeInitResult): number {
   if (result.ok) {
     return 0;
   }
-  if (result.error?.code === 'INVALID_NODE_NAME' || result.error?.code === 'INVALID_NODE_TYPE') {
+  if (
+    result.error?.code === 'INVALID_NODE_NAME' ||
+    result.error?.code === 'INVALID_NODE_TYPE' ||
+    result.error?.code === 'INVALID_ARGUMENTS'
+  ) {
     return 2;
   }
   return 1;

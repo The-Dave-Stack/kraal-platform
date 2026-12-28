@@ -17,6 +17,9 @@ export const defaultNodeInitHandler: NodeInitHandler = async (options, { hc, io 
     type: options.type,
     apply: options.apply,
     ...(options.nodesFile !== undefined ? { nodesFile: options.nodesFile } : {}),
+    ...(options.target !== undefined ? { target: options.target } : {}),
+    ...(options.via !== undefined ? { via: options.via } : {}),
+    ...(options.sshPubkey !== undefined ? { sshPubkey: options.sshPubkey } : {}),
     hc,
   });
   if (options.json) {
@@ -40,23 +43,54 @@ export function registerNodeInitCommand(nodeCommand: Command, runtime: CliRuntim
   return nodeCommand
     .command('init')
     .description('Plan or initialize a Kraal node (dry-run by default)')
-    .usage('<name> [--type <incus|native>] [--dry-run] [--apply] [--json]')
+    .usage(
+      '<name> [--type <incus|native>] [--target <ssh-target>] [--via <command>] [--ssh-pubkey <path>] [--dry-run] [--apply] [--json]',
+    )
     .allowExcessArguments(false)
     .argument('<name>', 'Target node name', parseNodeNameArgument)
     .option('--type <type>', 'Node provisioning type (incus or native)', parseNodeInitType, 'incus')
+    .addOption(
+      new Option(
+        '--target <ssh-target>',
+        'SSH target for hc machine add (e.g. kraal@<host-or-ip> or SSH host alias)',
+      ).conflicts('via'),
+    )
+    .addOption(
+      new Option(
+        '--via <command>',
+        'Custom transport command for hc machine add --via (cannot be combined with --target)',
+      ).conflicts('target'),
+    )
+    .option(
+      '--ssh-pubkey <path>',
+      'Path to SSH public key (.pub) to inject into cloud-init for kraal and kraal-admin',
+    )
     .addOption(new Option('--dry-run', 'Preview planned changes without mutating (default)'))
     .addOption(
       new Option('--apply', 'Apply planned node initialization').default(false).conflicts('dryRun'),
     )
     .option('--json', 'Emit machine-readable JSON output', false)
     .action(
-      async (node: string, options: { type: NodeInitType; apply?: boolean; json?: boolean }) => {
+      async (
+        node: string,
+        options: {
+          type: NodeInitType;
+          target?: string;
+          via?: string;
+          sshPubkey?: string;
+          apply?: boolean;
+          json?: boolean;
+        },
+      ) => {
         const code = await runtime.nodeInitHandler(
           {
             node,
             type: options.type,
             apply: Boolean(options.apply),
             json: Boolean(options.json),
+            ...(options.target !== undefined ? { target: options.target } : {}),
+            ...(options.via !== undefined ? { via: options.via } : {}),
+            ...(options.sshPubkey !== undefined ? { sshPubkey: options.sshPubkey } : {}),
           },
           { hc: runtime.hc, io: runtime.io },
         );

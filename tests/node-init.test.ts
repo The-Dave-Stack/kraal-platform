@@ -18,6 +18,9 @@ interface RecordedCall {
   args: readonly string[];
 }
 
+const TEST_SSH_PUBKEY =
+  'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockTestPublicKeyMaterialForKraalUnitTests01 test@example.com';
+
 function createMockRunner(overrides: Record<string, LocalCommandResult> = {}): {
   runner: LocalCommandRunner;
   calls: RecordedCall[];
@@ -37,6 +40,25 @@ function createMockRunner(overrides: Record<string, LocalCommandResult> = {}): {
     if (command === 'incus' && args[0] === 'info') {
       return { stdout: '', stderr: 'Error: Instance not found', exitCode: 1 };
     }
+    if (command === 'incus' && args[0] === 'list' && args[2] === '--format' && args[3] === 'json') {
+      const vmName = args[1] ?? 'vm';
+      return {
+        stdout: JSON.stringify([
+          {
+            name: vmName,
+            state: {
+              network: {
+                eth0: {
+                  addresses: [{ family: 'inet', address: '192.0.2.42', scope: 'global' }],
+                },
+              },
+            },
+          },
+        ]),
+        stderr: '',
+        exitCode: 0,
+      };
+    }
     if (defaults[key]) {
       return defaults[key]!;
     }
@@ -49,10 +71,13 @@ function createMockRunner(overrides: Record<string, LocalCommandResult> = {}): {
 describe('node init (E4-06, E4-07, E4-08)', () => {
   let tempDir: string;
   let nodesFile: string;
+  let sshPubkeyPath: string;
 
   beforeEach(async () => {
     tempDir = await mkdtemp(join(tmpdir(), 'kraal-node-init-'));
     nodesFile = join(tempDir, 'nodes.json');
+    sshPubkeyPath = join(tempDir, 'test_key.pub');
+    await writeFile(sshPubkeyPath, `${TEST_SSH_PUBKEY}\n`, 'utf8');
   });
 
   afterEach(async () => {
@@ -161,6 +186,7 @@ describe('node init (E4-06, E4-07, E4-08)', () => {
       type: 'incus',
       apply: true,
       nodesFile,
+      sshPubkey: sshPubkeyPath,
       runner,
     });
 
@@ -283,7 +309,7 @@ describe('node init (E4-06, E4-07, E4-08)', () => {
 
   it('rolls back applied steps and scrubs private paths/IPs/tokens on --apply failure', async () => {
     const { runner } = createMockRunner({
-      'hc machine add --name rollback-vm --install': {
+      'hc machine add --name rollback-vm --install kraal@192.0.2.42': {
         stdout: '',
         stderr: 'ssh failed for /home/bob/.ssh at 192.168.55.9 token github_pat_1234567890abcdef',
         exitCode: 1,
@@ -295,6 +321,7 @@ describe('node init (E4-06, E4-07, E4-08)', () => {
       type: 'incus',
       apply: true,
       nodesFile,
+      sshPubkey: sshPubkeyPath,
       runner,
     });
 
@@ -352,6 +379,7 @@ describe('node init (E4-06, E4-07, E4-08)', () => {
       type: 'incus',
       apply: true,
       nodesFile,
+      sshPubkey: sshPubkeyPath,
       runner: r1,
     });
     expect(res1.ok).toBe(false);
@@ -375,6 +403,7 @@ describe('node init (E4-06, E4-07, E4-08)', () => {
       type: 'incus',
       apply: true,
       nodesFile,
+      sshPubkey: sshPubkeyPath,
       runner: r2,
     });
     expect(res2.ok).toBe(false);
@@ -388,7 +417,7 @@ describe('node init (E4-06, E4-07, E4-08)', () => {
 
   it('redacts gho_/ghu_, short sk-, IPv6, user@host, and .ssh key paths via canonical redactSecrets and sanitizes INVALID_NODE_TYPE', async () => {
     const { runner } = createMockRunner({
-      'hc machine add --name secret-vm --install': {
+      'hc machine add --name secret-vm --install kraal@192.0.2.42': {
         stdout: '',
         stderr:
           'failed for bob@host.example.com at 2001:db8::99 using /home/bob/.ssh/id_ed25519 with gho_abc12345 ghu_xyz67890 sk-short12345',
@@ -401,6 +430,7 @@ describe('node init (E4-06, E4-07, E4-08)', () => {
       type: 'incus',
       apply: true,
       nodesFile,
+      sshPubkey: sshPubkeyPath,
       runner,
     });
     expect(res.ok).toBe(false);

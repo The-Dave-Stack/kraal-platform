@@ -21,9 +21,14 @@ export interface LocalCommandResult {
   exitCode: number;
 }
 
+export interface LocalCommandOptions {
+  timeoutMs?: number;
+}
+
 export type LocalCommandRunner = (
   command: string,
   args: readonly string[],
+  options?: LocalCommandOptions,
 ) => Promise<LocalCommandResult>;
 
 export interface HostPrepareRunOptions {
@@ -75,18 +80,29 @@ export function sanitizeHostText(text: string): string {
 export function defaultLocalCommandRunner(
   command: string,
   args: readonly string[],
+  options?: LocalCommandOptions,
 ): Promise<LocalCommandResult> {
+  const timeout = options?.timeoutMs ?? 30_000;
   return new Promise<LocalCommandResult>((resolve) => {
-    execFile(command, [...args], { encoding: 'utf8', timeout: 30_000 }, (error, stdout, stderr) => {
+    execFile(command, [...args], { encoding: 'utf8', timeout }, (error, stdout, stderr) => {
       if (!error) {
         resolve({ stdout, stderr, exitCode: 0 });
         return;
       }
-      const errCode = (error as NodeJS.ErrnoException).code;
-      const exitCode = typeof errCode === 'number' ? errCode : errCode === 'ENOENT' ? 127 : 1;
+      const err = error as NodeJS.ErrnoException & { killed?: boolean; signal?: string | null };
+      const timedOut = err.code === 'ETIMEDOUT' || (err.killed === true && Boolean(err.signal));
+      const errCode = err.code;
+      const exitCode = timedOut
+        ? 124
+        : typeof errCode === 'number'
+          ? errCode
+          : errCode === 'ENOENT'
+            ? 127
+            : 1;
+      const detail = stderr || (timedOut ? `Command timed out after ${timeout}ms` : error.message);
       resolve({
         stdout,
-        stderr: stderr || error.message,
+        stderr: detail,
         exitCode,
       });
     });
@@ -247,8 +263,39 @@ function getUfwRuleLines(ufwStatusOutput: string): string[] {
         !/^Default:/i.test(line) &&
         !/^New profiles:/i.test(line) &&
         !/^To\s+Action\s+From/i.test(line) &&
+        !/^\[\s*\]\s*To\s+Action\s+From/i.test(line) &&
         !/^--+$/.test(line),
-    );
+    )
+    .map((line) => line.replace(/^\[\s*\d+\]\s*/, ''));
+}
+
+const LOOPBACK_DNS_STUB_HOSTS = new Set(['127.0.0.53', '127.0.0.54', '127.0.0.1', '[::1]', '::1']);
+
+export function hasRealPort53Conflict(ssOutput: string): boolean {
+  const lines = ssOutput
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+
+  for (const line of lines) {
+    const cols = line.split(/\s+/);
+    // ss -ulnpH / -tlnpH columns: State Recv-Q Send-Q LocalAddress:Port PeerAddress:Port [Process]
+    const localAddrPort = cols.length >= 4 ? cols[3]! : line;
+    const withoutPort = localAddrPort.replace(/:53$/, '');
+    const hostPart = withoutPort.replace(/%[^:\]]+$/, '');
+    if (LOOPBACK_DNS_STUB_HOSTS.has(hostPart)) {
+      continue;
+    }
+    if (
+      hostPart.startsWith('127.0.0.53') ||
+      hostPart.startsWith('127.0.0.54') ||
+      (cols.length < 4 && /\b127\.0\.0\.5[34](?:%[^\s:]*)?:53\b/.test(line))
+    ) {
+      continue;
+    }
+    return true;
+  }
+  return false;
 }
 
 function findRuleIndex(ruleLines: readonly string[], pattern: RegExp): number {
@@ -432,6 +479,50 @@ export async function runHostPrepare(
     },
   });
 
+  const isUfwInactive = /^Status:\s+inactive\b/im.test(ufwStatus.stdout);
+  if (isUfwInactive) {
+    const inactiveInstruction =
+      'ufw is inactive; LAN egress deny rules are not enforced while ufw is disabled. Verify an explicit SSH allow rule (e.g. "sudo ufw allow 22/tcp") and enable ufw ("sudo ufw enable") before running "kraalctl host prepare --apply".';
+    if (mode === 'apply') {
+      executableSteps.push({
+        step: {
+          id: 'ufw-active',
+          description: 'Verify ufw firewall is active so LAN egress deny rules are enforced',
+          status: 'failed',
+          details: [inactiveInstruction],
+        },
+      });
+      return {
+        ...buildErrorResult(
+          mode,
+          executableSteps.map((e) => e.step),
+          {
+            code: 'UFW_INACTIVE',
+            message: inactiveInstruction,
+          },
+          warnings,
+        ),
+        operatorInstructions: [
+          'Verify operator SSH is allowed: sudo ufw allow 22/tcp',
+          'Enable ufw: sudo ufw enable',
+          'Then re-run: sudo kraalctl host prepare --apply',
+        ],
+      };
+    }
+    warnings.push(inactiveInstruction);
+    executableSteps.push({
+      step: {
+        id: 'ufw-active',
+        description: 'Verify ufw firewall is active so LAN egress deny rules are enforced',
+        status: 'planned',
+        command: 'ufw enable',
+        details: [
+          'ufw is currently inactive; enable ufw manually after verifying operator SSH allow rule before running --apply.',
+        ],
+      },
+    });
+  }
+
   // 5. Incus service & socket readiness.
   const [socketState, serviceState] = await Promise.all([
     runner('systemctl', ['is-active', 'incus.socket']),
@@ -472,12 +563,12 @@ export async function runHostPrepare(
   ]);
   const bridgeExists = bridgeCheck.exitCode === 0;
   const port53Occupied =
-    (udp53.exitCode === 0 && udp53.stdout.trim().length > 0) ||
-    (tcp53.exitCode === 0 && tcp53.stdout.trim().length > 0);
+    (udp53.exitCode === 0 && hasRealPort53Conflict(udp53.stdout)) ||
+    (tcp53.exitCode === 0 && hasRealPort53Conflict(tcp53.stdout));
 
   if (port53Occupied) {
     warnings.push(
-      'Port 53 is already bound on this host; configuring incusbr0 with raw.dnsmasq=port=0 (DHCP-only) to avoid dnsmasq EADDRINUSE conflicts.',
+      'Port 53 is already bound on a non-loopback address on this host; configuring incusbr0 with raw.dnsmasq=port=0 (DHCP-only), default storage pool, and default profile devices to avoid dnsmasq EADDRINUSE conflicts.',
     );
   }
 
@@ -523,6 +614,104 @@ export async function runHostPrepare(
         }),
   });
 
+  // When port 53 is occupied and we skip `incus admin init --minimal`, ensure default storage pool
+  // and default profile devices (root disk + eth0 nic) exist so `node init` can create VMs.
+  if (port53Occupied) {
+    const [storageCheck, profileDevicesCheck] = await Promise.all([
+      runner('incus', ['storage', 'show', 'default']),
+      runner('incus', ['profile', 'device', 'list', 'default']),
+    ]);
+    const storageExists =
+      storageCheck.exitCode === 0 &&
+      /(?:^name:\s*default\b|^driver:\s*\S+)/m.test(storageCheck.stdout);
+    const profileDevicesOut = profileDevicesCheck.exitCode === 0 ? profileDevicesCheck.stdout : '';
+    const hasRootDevice = /^root$/m.test(profileDevicesOut);
+    const hasEth0Device = /^eth0$/m.test(profileDevicesOut);
+
+    const createStorageArgs = ['storage', 'create', 'default', 'dir'] as const;
+    const deleteStorageArgs = ['storage', 'delete', 'default'] as const;
+    executableSteps.push({
+      step: {
+        id: 'incus-storage-pool',
+        description: 'Ensure default Incus storage pool ("default") exists',
+        status: storageExists ? 'already_satisfied' : 'planned',
+        command: formatCommand('incus', createStorageArgs),
+        rollbackCommand: formatCommand('incus', deleteStorageArgs),
+        details: storageExists
+          ? ['Default Incus storage pool "default" already exists.']
+          : [
+              'Creates default Incus storage pool required when skipping incus admin init --minimal.',
+            ],
+      },
+      ...(storageExists
+        ? {}
+        : {
+            exec: { command: 'incus', args: createStorageArgs },
+            rollbackExec: { command: 'incus', args: deleteStorageArgs },
+          }),
+    });
+
+    const addRootArgs = [
+      'profile',
+      'device',
+      'add',
+      'default',
+      'root',
+      'disk',
+      'path=/',
+      'pool=default',
+    ] as const;
+    const removeRootArgs = ['profile', 'device', 'remove', 'default', 'root'] as const;
+    executableSteps.push({
+      step: {
+        id: 'incus-profile-root',
+        description: 'Attach root disk device to Incus "default" profile',
+        status: hasRootDevice ? 'already_satisfied' : 'planned',
+        command: formatCommand('incus', addRootArgs),
+        rollbackCommand: formatCommand('incus', removeRootArgs),
+        details: hasRootDevice
+          ? ['Incus "default" profile already has a "root" disk device.']
+          : ['Attaches root disk (pool=default) to the "default" profile so VMs can boot.'],
+      },
+      ...(hasRootDevice
+        ? {}
+        : {
+            exec: { command: 'incus', args: addRootArgs },
+            rollbackExec: { command: 'incus', args: removeRootArgs },
+          }),
+    });
+
+    const addEth0Args = [
+      'profile',
+      'device',
+      'add',
+      'default',
+      'eth0',
+      'nic',
+      `network=${bridgeName}`,
+      'name=eth0',
+    ] as const;
+    const removeEth0Args = ['profile', 'device', 'remove', 'default', 'eth0'] as const;
+    executableSteps.push({
+      step: {
+        id: 'incus-profile-eth0',
+        description: `Attach eth0 nic (${bridgeName}) to Incus "default" profile`,
+        status: hasEth0Device ? 'already_satisfied' : 'planned',
+        command: formatCommand('incus', addEth0Args),
+        rollbackCommand: formatCommand('incus', removeEth0Args),
+        details: hasEth0Device
+          ? ['Incus "default" profile already has an "eth0" nic device.']
+          : [`Attaches eth0 nic (${bridgeName}) to the "default" profile.`],
+      },
+      ...(hasEth0Device
+        ? {}
+        : {
+            exec: { command: 'incus', args: addEth0Args },
+            rollbackExec: { command: 'incus', args: removeEth0Args },
+          }),
+    });
+  }
+
   // 7. ufw RFC1918 LAN-egress deny rules (MUST precede ufw route allow in on <bridge>).
   const ruleLines = getUfwRuleLines(ufwStatus.stdout);
   const escapedBridge = bridgeName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -530,6 +719,7 @@ export async function runHostPrepare(
     ruleLines,
     new RegExp(`\\bALLOW\\s+FWD\\b.*\\b${escapedBridge}\\b`, 'i'),
   );
+  const ufwHasExistingRules = ruleLines.length > 0;
 
   for (const cidr of RFC1918_CIDRS) {
     const escapedCidr = cidr.replace(/\./g, '\\.').replace(/\//g, '\\/');
@@ -539,7 +729,9 @@ export async function runHostPrepare(
     );
     const properlyOrdered = denyIdx !== -1 && (routeAllowIdx === -1 || denyIdx < routeAllowIdx);
 
-    const applyArgs = ['route', 'insert', '1', 'deny', 'in', 'on', bridgeName, 'to', cidr] as const;
+    const applyArgs = ufwHasExistingRules
+      ? (['route', 'insert', '1', 'deny', 'in', 'on', bridgeName, 'to', cidr] as const)
+      : (['route', 'deny', 'in', 'on', bridgeName, 'to', cidr] as const);
     const rollbackArgs = ['route', 'delete', 'deny', 'in', 'on', bridgeName, 'to', cidr] as const;
 
     executableSteps.push({
@@ -551,7 +743,11 @@ export async function runHostPrepare(
         rollbackCommand: formatCommand('ufw', rollbackArgs),
         details: properlyOrdered
           ? [`DENY FWD rule for ${cidr} on ${bridgeName} is already present before route allow.`]
-          : [`Will insert DENY FWD rule for ${cidr} on ${bridgeName} ahead of route allow.`],
+          : [
+              ufwHasExistingRules
+                ? `Will insert DENY FWD rule for ${cidr} on ${bridgeName} ahead of route allow.`
+                : `ufw has 0 existing rules; will add DENY FWD rule for ${cidr} on ${bridgeName} before route allow.`,
+            ],
       },
       ...(properlyOrdered
         ? {}
@@ -698,7 +894,36 @@ export async function runHostPrepare(
   }
 
   // Apply mode: execute only planned steps; roll back applied steps on failure.
+  const runRollback = async (
+    entries: readonly ExecutablePlanStep[],
+  ): Promise<ApplyRollbackSummary> => {
+    const rollbackErrors: string[] = [];
+    const rollbackExecutedCommands: string[] = [];
+    for (const applied of [...entries].reverse()) {
+      if (!applied.rollbackExec) {
+        continue;
+      }
+      const cmdStr = formatCommand(applied.rollbackExec.command, applied.rollbackExec.args);
+      rollbackExecutedCommands.push(cmdStr);
+      const rbRes = await runner(applied.rollbackExec.command, applied.rollbackExec.args, {
+        timeoutMs: 60_000,
+      });
+      if (rbRes.exitCode !== 0) {
+        rollbackErrors.push(
+          `${cmdStr}: ${sanitizeHostText(rbRes.stderr.trim() || `exit ${rbRes.exitCode}`)}`,
+        );
+      }
+    }
+    return {
+      attempted: rollbackExecutedCommands.length > 0,
+      succeeded: rollbackErrors.length === 0,
+      commands: rollbackExecutedCommands,
+      ...(rollbackErrors.length > 0 ? { errors: rollbackErrors } : {}),
+    };
+  };
+
   const appliedEntries: ExecutablePlanStep[] = [];
+  const rollbackableEntries: ExecutablePlanStep[] = [];
   for (let i = 0; i < executableSteps.length; i += 1) {
     const entry = executableSteps[i]!;
     if (entry.step.status !== 'planned' || !entry.exec) {
@@ -723,29 +948,7 @@ export async function runHostPrepare(
         }
       }
 
-      const rollbackErrors: string[] = [];
-      const rollbackExecutedCommands: string[] = [];
-      for (const applied of [...appliedEntries].reverse()) {
-        if (!applied.rollbackExec) {
-          continue;
-        }
-        const cmdStr = formatCommand(applied.rollbackExec.command, applied.rollbackExec.args);
-        rollbackExecutedCommands.push(cmdStr);
-        const rbRes = await runner(applied.rollbackExec.command, applied.rollbackExec.args);
-        if (rbRes.exitCode !== 0) {
-          rollbackErrors.push(
-            `${cmdStr}: ${sanitizeHostText(rbRes.stderr.trim() || `exit ${rbRes.exitCode}`)}`,
-          );
-        }
-      }
-
-      const rollback: ApplyRollbackSummary = {
-        attempted: rollbackExecutedCommands.length > 0,
-        succeeded: rollbackErrors.length === 0,
-        commands: rollbackExecutedCommands,
-        ...(rollbackErrors.length > 0 ? { errors: rollbackErrors } : {}),
-      };
-
+      const rollback = await runRollback(rollbackableEntries);
       return buildErrorResult(
         mode,
         executableSteps.map((e) => e.step),
@@ -758,8 +961,74 @@ export async function runHostPrepare(
       );
     }
 
+    const ufwSkippedExisting =
+      entry.exec.command === 'ufw' &&
+      /skipping\s+(?:inserting|adding)\s+existing\s+rule/i.test(`${res.stdout}\n${res.stderr}`);
     entry.step.status = 'applied';
     appliedEntries.push(entry);
+    if (!ufwSkippedExisting) {
+      rollbackableEntries.push(entry);
+    }
+  }
+
+  // Post-apply verification: re-read `ufw status numbered` when any ufw rule was mutated
+  // and verify all RFC1918 deny rules actually precede any ALLOW FWD rule on the bridge.
+  const mutatedUfw = appliedEntries.some((entry) => entry.step.id.startsWith('ufw-'));
+  if (mutatedUfw) {
+    const verifyRes = await runner('ufw', ['status', 'numbered'], { timeoutMs: 30_000 });
+    if (verifyRes.exitCode !== 0) {
+      const rollback = await runRollback(rollbackableEntries);
+      return buildErrorResult(
+        mode,
+        executableSteps.map((e) => e.step),
+        {
+          code: 'UFW_RULE_ORDER_INVALID',
+          message: `Post-apply verification failed: unable to read "ufw status numbered" (exit ${verifyRes.exitCode}).`,
+        },
+        warnings,
+        rollback,
+      );
+    }
+    const finalRules = getUfwRuleLines(verifyRes.stdout);
+    const finalRouteAllowIdx = findRuleIndex(
+      finalRules,
+      new RegExp(`\\bALLOW\\s+FWD\\b.*\\b${escapedBridge}\\b`, 'i'),
+    );
+    const misorderedCidrs: string[] = [];
+    for (const cidr of RFC1918_CIDRS) {
+      const escapedCidr = cidr.replace(/\./g, '\\.').replace(/\//g, '\\/');
+      const finalDenyIdx = findRuleIndex(
+        finalRules,
+        new RegExp(`${escapedCidr}.*\\bDENY\\s+FWD\\b.*\\b${escapedBridge}\\b`, 'i'),
+      );
+      const okOrder =
+        finalDenyIdx !== -1 && (finalRouteAllowIdx === -1 || finalDenyIdx < finalRouteAllowIdx);
+      if (!okOrder) {
+        misorderedCidrs.push(cidr);
+        const stepId = `ufw-deny-rfc1918-${cidr.split('.')[0]}`;
+        const matching = executableSteps.find((e) => e.step.id === stepId);
+        if (matching) {
+          matching.step.status = 'failed';
+          matching.step.details = [
+            ...(matching.step.details ?? []),
+            `Post-apply "ufw status numbered" check failed: DENY FWD rule for ${cidr} does not precede ALLOW FWD on ${bridgeName}. Delete the existing misordered rule and re-run.`,
+          ];
+        }
+      }
+    }
+    if (misorderedCidrs.length > 0) {
+      const rollback = await runRollback(rollbackableEntries);
+      return buildErrorResult(
+        mode,
+        executableSteps.map((e) => e.step),
+        {
+          code: 'UFW_RULE_ORDER_INVALID',
+          message: `Post-apply ufw rule-order verification failed for ${misorderedCidrs.join(', ')}: DENY FWD rules must precede ALLOW FWD on ${bridgeName} (ufw skips inserting duplicate rules). Delete the misordered rule(s) first and re-run.`,
+        },
+        warnings,
+        rollback,
+      );
+    }
   }
 
   const rollbackCommands = appliedEntries
