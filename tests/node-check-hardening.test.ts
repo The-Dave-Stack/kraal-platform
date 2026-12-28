@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
@@ -781,6 +781,63 @@ describe('OPERATOR_AUTH_SCRIPT harness auth classification regressions', () => {
       expect(kv.get('HARNESS_AUTH_agy')).toBe('authenticated');
       expect(kv.get('HARNESS_AUTH_claude')).toBe('unauthenticated');
       expect(kv.has('HARNESS_AUTH_codex')).toBe(false);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('batches all missing harnesses into a single interactive shell invocation', async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'kraal-batched-shell-'));
+    const homeDir = join(tempDir, 'home');
+    const localBin = join(homeDir, '.local', 'bin');
+    const countFile = join(tempDir, 'shell-invocations.log');
+    const countingShell = join(tempDir, 'counting-shell.sh');
+    mkdirSync(localBin, { recursive: true });
+
+    try {
+      writeFileSync(
+        join(localBin, 'agy'),
+        '#!/bin/sh\nprintf "Signed in as user@example.com\\n"\nexit 0\n',
+        { encoding: 'utf8', mode: 0o755 },
+      );
+      chmodSync(join(localBin, 'agy'), 0o755);
+
+      writeFileSync(
+        join(localBin, 'claude'),
+        '#!/bin/sh\nprintf \'{"loggedIn": false}\\n\'\nexit 0\n',
+        { encoding: 'utf8', mode: 0o755 },
+      );
+      chmodSync(join(localBin, 'claude'), 0o755);
+
+      writeFileSync(join(homeDir, '.bashrc'), 'export PATH="$HOME/.local/bin:$PATH"\n', 'utf8');
+
+      writeFileSync(
+        countingShell,
+        ['#!/bin/sh', `printf '1\\n' >> ${JSON.stringify(countFile)}`, 'exec /bin/bash "$@"'].join(
+          '\n',
+        ) + '\n',
+        { encoding: 'utf8', mode: 0o755 },
+      );
+      chmodSync(countingShell, 0o755);
+
+      const res = await runShellDetached(OPERATOR_AUTH_SCRIPT, {
+        PATH: '/usr/bin:/bin',
+        HOME: homeDir,
+        SHELL: countingShell,
+      });
+      expect(res.status).toBe(0);
+
+      const kv = parseKeyValues(res.stdout, [['GH_STATUS_BEGIN', 'GH_STATUS_END']]);
+      expect(kv.get('HARNESSES')).toBe('agy claude');
+      expect(kv.get('HARNESS_AUTH_agy')).toBe('authenticated');
+      expect(kv.get('HARNESS_AUTH_claude')).toBe('unauthenticated');
+      expect(kv.has('HARNESS_AUTH_codex')).toBe(false);
+
+      const invocations = readFileSync(countFile, 'utf8')
+        .trim()
+        .split('\n')
+        .filter((line) => line.length > 0);
+      expect(invocations).toHaveLength(1);
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }

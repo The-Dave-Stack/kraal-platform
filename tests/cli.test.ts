@@ -7,9 +7,12 @@ import { runCli } from '../src/cli/run.js';
 import type {
   AgentStatusHandler,
   CliIo,
+  HostPrepareHandler,
   McpHandler,
   NodeCheckHandler,
+  NodeInitHandler,
   NodeStatusHandler,
+  NodeSyncHandler,
 } from '../src/cli/types.js';
 import { getPackageVersion } from '../src/cli/version.js';
 import type { HcExecResult, HcRunner } from '../src/hc/runner.js';
@@ -455,6 +458,65 @@ describe('runCli', () => {
     expect(capture.stderr()).toBe('');
   });
 
+  it('wires host prepare, node init, and node sync CLI stubs with safe dry-run defaults', async () => {
+    const hc = createDummyHc();
+
+    const hostCapture = createCapturedIo();
+    const hostPrepareHandler = vi.fn<HostPrepareHandler>(async () => 0);
+    expect(
+      await runCli(['host', 'prepare', '--json'], {
+        io: hostCapture.io,
+        hc,
+        hostPrepareHandler,
+      }),
+    ).toBe(0);
+    expect(hostPrepareHandler).toHaveBeenCalledWith(
+      { apply: false, json: true },
+      { hc, io: hostCapture.io },
+    );
+
+    const initCapture = createCapturedIo();
+    const nodeInitHandler = vi.fn<NodeInitHandler>(async () => 0);
+    expect(
+      await runCli(['node', 'init', 'node-1', '--type', 'native', '--apply', '--json'], {
+        io: initCapture.io,
+        hc,
+        nodeInitHandler,
+      }),
+    ).toBe(0);
+    expect(nodeInitHandler).toHaveBeenCalledWith(
+      { node: 'node-1', type: 'native', apply: true, json: true },
+      { hc, io: initCapture.io },
+    );
+
+    const syncCapture = createCapturedIo();
+    const nodeSyncHandler = vi.fn<NodeSyncHandler>(async () => 0);
+    expect(
+      await runCli(['node', 'sync', '--all', '--apply', '--allow-idle-agents', '--json'], {
+        io: syncCapture.io,
+        hc,
+        nodeSyncHandler,
+      }),
+    ).toBe(0);
+    expect(nodeSyncHandler).toHaveBeenCalledWith(
+      { all: true, apply: true, allowIdleAgents: true, json: true },
+      { hc, io: syncCapture.io },
+    );
+
+    // Default stub returns exit 1 with NOT_IMPLEMENTED
+    const stubCapture = createCapturedIo();
+    expect(await runCli(['host', 'prepare'], { io: stubCapture.io, hc })).toBe(1);
+    expect(stubCapture.stderr()).toContain('NOT_IMPLEMENTED');
+
+    const stubJsonCapture = createCapturedIo();
+    expect(await runCli(['node', 'sync', '--json'], { io: stubJsonCapture.io, hc })).toBe(1);
+    expect(JSON.parse(stubJsonCapture.stdout())).toMatchObject({
+      ok: false,
+      command: 'node sync',
+      error: { code: 'NOT_IMPLEMENTED' },
+    });
+  });
+
   it.each([
     { argv: ['unknown'], expectedPattern: /unknown command 'unknown'/i },
     { argv: ['--bogus'], expectedPattern: /unknown option '--bogus'/i },
@@ -485,6 +547,18 @@ describe('runCli', () => {
     { argv: ['agent', 'status', '--timeout', 'abc'], expectedPattern: /Invalid --timeout/i },
     { argv: ['mcp', 'extra'], expectedPattern: /too many arguments/i },
     { argv: ['mcp', '--bogus'], expectedPattern: /unknown option '--bogus'/i },
+    { argv: ['host'], expectedPattern: /missing subcommand/i },
+    { argv: ['host', 'bogus'], expectedPattern: /unknown subcommand "host bogus"/i },
+    { argv: ['host', 'prepare', '--dry-run', '--apply'], expectedPattern: /cannot be used with/i },
+    { argv: ['node', 'init'], expectedPattern: /missing required argument 'name'/i },
+    { argv: ['node', 'init', 'node-1', '--type', 'docker'], expectedPattern: /Invalid --type/i },
+    { argv: ['node', 'init', 'user@host'], expectedPattern: /Invalid node name/i },
+    {
+      argv: ['node', 'init', 'node-1', '--dry-run', '--apply'],
+      expectedPattern: /cannot be used with/i,
+    },
+    { argv: ['node', 'sync', 'user@host'], expectedPattern: /Invalid node name/i },
+    { argv: ['node', 'sync', '--dry-run', '--apply'], expectedPattern: /cannot be used with/i },
   ])(
     'prints clean error to stderr (no stack trace) and exits 2 for invalid argv $argv',
     async ({ argv, expectedPattern }) => {

@@ -62,7 +62,8 @@ describe('getNodesStatus', () => {
 
     const table = formatNodesStatusTable(result);
     expect(table).toContain('0 registered');
-    expect(table).toContain('No nodes registered');
+    expect(table).toContain('No nodes registered in Kraal node registry.');
+    expect(table).not.toContain('registered in hc');
   });
 
   it('lists fleet in a single machineLs call and probes connected nodes', async () => {
@@ -653,6 +654,46 @@ describe('getNodesStatus', () => {
         status: 'timeout',
         reasonCode: NODE_STATUS_REASON_CODES.TIMEOUT,
         hcState: 'connected',
+      },
+    ]);
+  });
+
+  it('emits degraded with NODE_NEEDS_LOGIN without probing when hc reports needs_login or needs-login', async () => {
+    const hc: HcRunner = {
+      machineLs: vi.fn(async () =>
+        okExec(
+          JSON.stringify({
+            machines: [
+              { name: 'node-login-1', state: 'needs_login', keeps_running_after_logout: true },
+              { name: 'node-login-2', state: 'needs-login' },
+            ],
+          }),
+        ),
+      ),
+      execOnNode: vi.fn(),
+    };
+
+    const result = await getNodesStatus(hc, {
+      registry: makeRegistry(['node-login-1', 'node-login-2']),
+      now: fixedNow,
+    });
+
+    expect(hc.execOnNode).not.toHaveBeenCalled();
+    expect(result.ok).toBe(true);
+    if (!result.ok) throw new Error('Expected ok result');
+    expect(result.nodes).toEqual([
+      {
+        name: 'node-login-1',
+        status: 'degraded',
+        reasonCode: NODE_STATUS_REASON_CODES.NEEDS_LOGIN,
+        hcState: 'needs_login',
+        keepsRunningAfterLogout: true,
+      },
+      {
+        name: 'node-login-2',
+        status: 'degraded',
+        reasonCode: NODE_STATUS_REASON_CODES.NEEDS_LOGIN,
+        hcState: 'needs-login',
       },
     ]);
   });

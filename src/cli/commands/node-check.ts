@@ -1,12 +1,13 @@
 import { InvalidArgumentError } from 'commander';
 import type { Command } from 'commander';
 
+import { isValidNodeName } from '../../hc/runner.js';
 import type { CliRuntime } from '../types.js';
 
 export function parseNodeNameArgument(value: string): string {
-  if (value.length === 0 || value.trim() !== value || /\s/.test(value) || value.startsWith('-')) {
+  if (!isValidNodeName(value)) {
     throw new InvalidArgumentError(
-      `Invalid node name "${value}": must be non-empty, contain no whitespace, and not start with "-".`,
+      `Invalid node name "${value}": must match [A-Za-z0-9][A-Za-z0-9._-]* (no whitespace, leading "-", "@", or shell metacharacters).`,
     );
   }
   return value;
