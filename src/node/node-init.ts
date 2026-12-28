@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto';
-import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
+import { access, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 
 import { assertValidNodeName } from '../hc/runner.js';
 import type { HcRunner } from '../hc/runner.js';
@@ -30,6 +30,9 @@ export const NODE_INIT_TIMEOUTS = {
   probe: 30_000,
   incusInit: 900_000,
   incusStart: 120_000,
+  vmAgentWait: 90_000,
+  vmAgentPollInterval: 3_000,
+  vmAgentProbe: 5_000,
   cloudInitWait: 600_000,
   sshHardening: 600_000,
   toolchain: 600_000,
@@ -49,6 +52,8 @@ export interface NodeInitRunOptions {
   homeDir?: string;
   runner?: LocalCommandRunner;
   hc?: HcRunner;
+  vmAgentWaitMs?: number;
+  vmAgentPollIntervalMs?: number;
 }
 
 export interface NodeInitResult extends ApplyResult {
@@ -66,7 +71,9 @@ interface ExecutableNodeInitStep {
 
 interface ExistingNodeState {
   sshHardened: boolean;
-  shadowUnlocked: boolean;
+  sshConfExists: boolean;
+  kraalShadowUnlocked: boolean;
+  adminShadowUnlocked: boolean;
   sysctlConfigured: boolean;
   lingerEnabled: boolean;
   toolchainInstalled: boolean;
@@ -74,7 +81,9 @@ interface ExistingNodeState {
 
 const DEFAULT_EXISTING_NODE_STATE: ExistingNodeState = {
   sshHardened: false,
-  shadowUnlocked: false,
+  sshConfExists: false,
+  kraalShadowUnlocked: false,
+  adminShadowUnlocked: false,
   sysctlConfigured: false,
   lingerEnabled: false,
   toolchainInstalled: false,
@@ -83,7 +92,21 @@ const DEFAULT_EXISTING_NODE_STATE: ExistingNodeState = {
 const SSH_PUBKEY_LINE_PATTERN =
   /^(?:ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp256|ecdsa-sha2-nistp384|ecdsa-sha2-nistp521|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)\s+[A-Za-z0-9+/=]{16,}(?:\s+[^\r\n]*)?$/;
 
+const DEFAULT_SSH_KEY_NAMES = new Set([
+  'id_ed25519',
+  'id_ed25519_sk',
+  'id_rsa',
+  'id_ecdsa',
+  'id_ecdsa_sk',
+  'id_dsa',
+]);
+
 const NODE_STATE_PROBE_SCRIPT = [
+  'if [ -f /etc/ssh/sshd_config.d/99-kraal.conf ]; then',
+  '  echo "SSH_CONF_EXISTS=1"',
+  'else',
+  '  echo "SSH_CONF_EXISTS=0"',
+  'fi',
   'if [ -f /etc/ssh/sshd_config.d/99-kraal.conf ] \\',
   "  && grep -Eq '^[[:space:]]*PasswordAuthentication[[:space:]]+no\\b' /etc/ssh/sshd_config.d/99-kraal.conf \\",
   "  && grep -Eq '^[[:space:]]*KbdInteractiveAuthentication[[:space:]]+no\\b' /etc/ssh/sshd_config.d/99-kraal.conf \\",
@@ -92,10 +115,16 @@ const NODE_STATE_PROBE_SCRIPT = [
   '  echo "SSH_HARDENED=1"',
   'fi',
   'KRAAL_PW=$(getent shadow kraal 2>/dev/null | cut -d: -f2)',
+  'if [ -n "$KRAAL_PW" ] && [ "$KRAAL_PW" != "!" ] && [ "$KRAAL_PW" != "!!" ]; then',
+  '  echo "KRAAL_SHADOW_UNLOCKED=1"',
+  'else',
+  '  echo "KRAAL_SHADOW_UNLOCKED=0"',
+  'fi',
   'ADMIN_PW=$(getent shadow kraal-admin 2>/dev/null | cut -d: -f2)',
-  'if [ -n "$KRAAL_PW" ] && [ "$KRAAL_PW" != "!" ] && [ "$KRAAL_PW" != "!!" ] \\',
-  '  && [ -n "$ADMIN_PW" ] && [ "$ADMIN_PW" != "!" ] && [ "$ADMIN_PW" != "!!" ]; then',
-  '  echo "SHADOW_UNLOCKED=1"',
+  'if [ -n "$ADMIN_PW" ] && [ "$ADMIN_PW" != "!" ] && [ "$ADMIN_PW" != "!!" ]; then',
+  '  echo "ADMIN_SHADOW_UNLOCKED=1"',
+  'else',
+  '  echo "ADMIN_SHADOW_UNLOCKED=0"',
   'fi',
   'if [ -f /etc/sysctl.d/99-kraal-userns.conf ] \\',
   "  && grep -Eq '^[[:space:]]*kernel\\.apparmor_restrict_unprivileged_userns[[:space:]]*=[[:space:]]*1\\b' /etc/sysctl.d/99-kraal-userns.conf; then",
@@ -113,9 +142,13 @@ const NODE_STATE_PROBE_SCRIPT = [
 ].join('\n');
 
 function parseExistingNodeState(stdout: string): ExistingNodeState {
+  const legacyShadowUnlocked = /^SHADOW_UNLOCKED=1$/m.test(stdout);
+  const sshHardened = /^SSH_HARDENED=1$/m.test(stdout);
   return {
-    sshHardened: /^SSH_HARDENED=1$/m.test(stdout),
-    shadowUnlocked: /^SHADOW_UNLOCKED=1$/m.test(stdout),
+    sshHardened,
+    sshConfExists: /^SSH_CONF_EXISTS=1$/m.test(stdout) || sshHardened,
+    kraalShadowUnlocked: /^KRAAL_SHADOW_UNLOCKED=1$/m.test(stdout) || legacyShadowUnlocked,
+    adminShadowUnlocked: /^ADMIN_SHADOW_UNLOCKED=1$/m.test(stdout) || legacyShadowUnlocked,
     sysctlConfigured: /^SYSCTL_OK=1$/m.test(stdout),
     lingerEnabled: /^LINGER=yes$/m.test(stdout),
     toolchainInstalled: /^TOOLCHAIN_OK=1$/m.test(stdout),
@@ -156,7 +189,7 @@ async function resolveSshPublicKey(options: {
   homeDir?: string;
   env?: NodeJS.ProcessEnv;
 }): Promise<
-  | { ok: true; publicKey: string | null }
+  | { ok: true; publicKey: string | null; pubkeyPath: string | null }
   | { ok: false; code: 'PRIVATE_KEY_REJECTED' | 'INVALID_SSH_PUBKEY'; message: string }
 > {
   if (options.sshPubkey !== undefined) {
@@ -170,7 +203,11 @@ async function resolveSshPublicKey(options: {
         message: 'Unable to read SSH public key file specified by --ssh-pubkey.',
       };
     }
-    return validateSshPublicKeyContent(raw);
+    const validated = validateSshPublicKeyContent(raw);
+    if (!validated.ok) {
+      return validated;
+    }
+    return { ok: true, publicKey: validated.publicKey, pubkeyPath: options.sshPubkey };
   }
 
   const home = options.homeDir ?? options.env?.['HOME'] ?? homedir();
@@ -189,10 +226,49 @@ async function resolveSshPublicKey(options: {
     if (!validated.ok) {
       return validated;
     }
-    return validated;
+    return { ok: true, publicKey: validated.publicKey, pubkeyPath: candidate };
   }
 
-  return { ok: true, publicKey: null };
+  return { ok: true, publicKey: null, pubkeyPath: null };
+}
+
+async function resolveMatchingNonDefaultPrivateKey(
+  pubkeyPath: string | null,
+  home: string,
+): Promise<string | null> {
+  if (!pubkeyPath || !pubkeyPath.endsWith('.pub')) {
+    return null;
+  }
+  const candidate = pubkeyPath.slice(0, -4);
+  if (candidate.length === 0) {
+    return null;
+  }
+  const isDefaultKey =
+    dirname(candidate) === join(home, '.ssh') && DEFAULT_SSH_KEY_NAMES.has(basename(candidate));
+  if (isDefaultKey) {
+    return null;
+  }
+  try {
+    await access(candidate);
+    return candidate;
+  } catch {
+    return null;
+  }
+}
+
+function quoteViaArg(value: string): string {
+  return /^[A-Za-z0-9_./:@+-]+$/.test(value) ? value : `'${value.replace(/'/g, "'\\''")}'`;
+}
+
+export function buildSshViaCommand(privateKeyPath: string, target: string): string {
+  return `ssh -i ${quoteViaArg(privateKeyPath)} -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new ${quoteViaArg(target)}`;
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    timer.unref();
+  });
 }
 
 export function buildHcMachineAddArgs(options: {
@@ -510,6 +586,8 @@ export async function runNodeInit(options: NodeInitRunOptions): Promise<NodeInit
   };
 
   let existingState: ExistingNodeState = { ...DEFAULT_EXISTING_NODE_STATE };
+  let matchingPrivateKeyPath: string | null = null;
+  const resolvedHome = options.homeDir ?? options.env?.['HOME'] ?? homedir();
 
   if (nodeType === 'incus') {
     const pubkeyResolution = await resolveSshPublicKey({
@@ -528,6 +606,13 @@ export async function runNodeInit(options: NodeInitRunOptions): Promise<NodeInit
           message: pubkeyResolution.message,
         },
         warnings,
+      );
+    }
+
+    if (!trimmedVia) {
+      matchingPrivateKeyPath = await resolveMatchingNonDefaultPrivateKey(
+        pubkeyResolution.pubkeyPath,
+        resolvedHome,
       );
     }
 
@@ -561,6 +646,30 @@ export async function runNodeInit(options: NodeInitRunOptions): Promise<NodeInit
       );
     }
 
+    if (!vmExists && (alreadyInHc || alreadyInRegistry)) {
+      const whereRegistered =
+        alreadyInHc && alreadyInRegistry
+          ? 'in local hc and Kraal node registry'
+          : alreadyInHc
+            ? 'in local hc'
+            : 'in Kraal node registry';
+      const msg = `Node "${node}" is already registered (${whereRegistered}), but no local Incus VM "${node}" exists on this host. Refusing to create a duplicate VM; verify you are on the intended Incus host or remove the stale registration first.`;
+      if (mode === 'apply') {
+        return buildErrorResult(
+          node,
+          nodeType,
+          mode,
+          [],
+          {
+            code: 'NODE_ALREADY_REGISTERED_VM_MISSING',
+            message: msg,
+          },
+          warnings,
+        );
+      }
+      warnings.push(msg);
+    }
+
     if (!vmExists && pubkeyResolution.publicKey === null) {
       if (mode === 'apply') {
         return buildErrorResult(
@@ -587,7 +696,27 @@ export async function runNodeInit(options: NodeInitRunOptions): Promise<NodeInit
         ['exec', node, '--', 'sh', '-c', NODE_STATE_PROBE_SCRIPT],
         { timeoutMs: NODE_INIT_TIMEOUTS.probe },
       );
-      if (stateProbe.exitCode === 0) {
+      if (stateProbe.exitCode !== 0) {
+        const detail = redactSecrets(
+          stateProbe.stderr.trim() || stateProbe.stdout.trim() || `exit ${stateProbe.exitCode}`,
+        );
+        if (mode === 'apply') {
+          return buildErrorResult(
+            node,
+            nodeType,
+            mode,
+            [],
+            {
+              code: 'STATE_PROBE_FAILED',
+              message: `Fail-closed: unable to probe existing Incus VM "${node}" state (${detail}); refusing to mutate or roll back blindly.`,
+            },
+            warnings,
+          );
+        }
+        warnings.push(
+          `State probe for existing Incus VM "${node}" failed (${detail}); dry-run plan assumes unconfigured state.`,
+        );
+      } else {
         existingState = parseExistingNodeState(stateProbe.stdout);
       }
     }
@@ -671,30 +800,74 @@ export async function runNodeInit(options: NodeInitRunOptions): Promise<NodeInit
           }),
     });
 
+    const vmAgentWaitMs = options.vmAgentWaitMs ?? NODE_INIT_TIMEOUTS.vmAgentWait;
+    const vmAgentPollIntervalMs =
+      options.vmAgentPollIntervalMs ?? NODE_INIT_TIMEOUTS.vmAgentPollInterval;
+
     executableSteps.push({
       step: {
         id: 'cloud-init-wait',
-        description: 'Wait for cloud-init provisioning to complete inside the VM',
+        description:
+          'Wait for Incus VM agent and cloud-init provisioning to complete inside the VM',
         status: vmExists ? 'already_satisfied' : 'planned',
         command: `incus exec ${node} -- cloud-init status --wait`,
         details: vmExists
           ? [`VM "${node}" already provisioned.`]
-          : ['Ensures users and base networking are ready before package setup.'],
+          : [
+              'Polls Incus VM agent readiness (incus exec -- true) before running cloud-init status --wait.',
+            ],
       },
       ...(vmExists
         ? {}
         : {
-            execute: () =>
-              runCmd(
+            execute: async () => {
+              const deadline = Date.now() + vmAgentWaitMs;
+              let agentReady = false;
+              let lastErr: string | undefined;
+              while (true) {
+                const probe = await runCmd(
+                  'incus',
+                  ['exec', node, '--', 'true'],
+                  NODE_INIT_TIMEOUTS.vmAgentProbe,
+                );
+                if (probe.ok) {
+                  agentReady = true;
+                  break;
+                }
+                lastErr = probe.error;
+                if (Date.now() >= deadline) {
+                  break;
+                }
+                await delay(vmAgentPollIntervalMs);
+              }
+              if (!agentReady) {
+                return {
+                  ok: false,
+                  error: `Timed out waiting for Incus VM agent on "${node}": ${lastErr ?? 'agent unavailable'}`,
+                };
+              }
+              return runCmd(
                 'incus',
                 ['exec', node, '--', 'cloud-init', 'status', '--wait'],
                 NODE_INIT_TIMEOUTS.cloudInitWait,
-              ),
+              );
+            },
           }),
     });
 
-    const sshHardeningCmd =
-      "apt-get update && apt-get install -y openssh-server git gh jq curl build-essential ca-certificates gnupg unzip && printf 'PasswordAuthentication no\\nKbdInteractiveAuthentication no\\nPermitRootLogin no\\nPubkeyAuthentication yes\\n' > /etc/ssh/sshd_config.d/99-kraal.conf && (systemctl reload ssh || systemctl reload sshd)";
+    const sshReloadCmd =
+      '(systemctl try-reload-or-restart ssh || systemctl try-reload-or-restart sshd)';
+    const sshConfBackupPrefix = existingState.sshConfExists
+      ? 'cp -p /etc/ssh/sshd_config.d/99-kraal.conf /etc/ssh/sshd_config.d/.99-kraal.conf.kraal-bak && '
+      : '';
+    const sshHardeningCmd = `${sshConfBackupPrefix}apt-get update && apt-get install -y openssh-server git gh jq curl build-essential ca-certificates gnupg unzip && printf 'PasswordAuthentication no\\nKbdInteractiveAuthentication no\\nPermitRootLogin no\\nPubkeyAuthentication yes\\n' > /etc/ssh/sshd_config.d/99-kraal.conf && ${sshReloadCmd}`;
+    const sshHardeningRollbackCmd = existingState.sshConfExists
+      ? `mv -f /etc/ssh/sshd_config.d/.99-kraal.conf.kraal-bak /etc/ssh/sshd_config.d/99-kraal.conf && ${sshReloadCmd}`
+      : 'rm -f /etc/ssh/sshd_config.d/99-kraal.conf';
+    const sshHardeningRollbackDisplay = existingState.sshConfExists
+      ? `incus exec ${node} -- sh -c "${sshHardeningRollbackCmd}"`
+      : `incus exec ${node} -- rm -f /etc/ssh/sshd_config.d/99-kraal.conf`;
+
     executableSteps.push({
       step: {
         id: 'ssh-hardening',
@@ -702,15 +875,16 @@ export async function runNodeInit(options: NodeInitRunOptions): Promise<NodeInit
           'Install base packages and write hardened key-only SSH config (/etc/ssh/sshd_config.d/99-kraal.conf)',
         status: existingState.sshHardened ? 'already_satisfied' : 'planned',
         command: `incus exec ${node} -- sh -c "${sshHardeningCmd}"`,
-        ...(existingState.sshHardened
-          ? {}
-          : {
-              rollbackCommand: `incus exec ${node} -- rm -f /etc/ssh/sshd_config.d/99-kraal.conf`,
-            }),
+        ...(existingState.sshHardened ? {} : { rollbackCommand: sshHardeningRollbackDisplay }),
         details: existingState.sshHardened
           ? ['/etc/ssh/sshd_config.d/99-kraal.conf already contains required hardening directives.']
           : [
               'Enforces PasswordAuthentication no, KbdInteractiveAuthentication no, PermitRootLogin no, PubkeyAuthentication yes.',
+              ...(existingState.sshConfExists
+                ? [
+                    'Pre-existing /etc/ssh/sshd_config.d/99-kraal.conf will be backed up to .99-kraal.conf.kraal-bak and restored on rollback.',
+                  ]
+                : []),
             ],
       },
       ...(existingState.sshHardened
@@ -723,14 +897,20 @@ export async function runNodeInit(options: NodeInitRunOptions): Promise<NodeInit
                 NODE_INIT_TIMEOUTS.sshHardening,
               ),
             rollback: async () => {
-              const res = await runCmd(
-                'incus',
-                ['exec', node, '--', 'rm', '-f', '/etc/ssh/sshd_config.d/99-kraal.conf'],
-                NODE_INIT_TIMEOUTS.rollback,
-              );
+              const res = existingState.sshConfExists
+                ? await runCmd(
+                    'incus',
+                    ['exec', node, '--', 'sh', '-c', sshHardeningRollbackCmd],
+                    NODE_INIT_TIMEOUTS.rollback,
+                  )
+                : await runCmd(
+                    'incus',
+                    ['exec', node, '--', 'rm', '-f', '/etc/ssh/sshd_config.d/99-kraal.conf'],
+                    NODE_INIT_TIMEOUTS.rollback,
+                  );
               return {
                 ok: res.ok,
-                command: `incus exec ${node} -- rm -f /etc/ssh/sshd_config.d/99-kraal.conf`,
+                command: sshHardeningRollbackDisplay,
                 ...(res.error ? { error: res.error } : {}),
               };
             },
@@ -738,27 +918,35 @@ export async function runNodeInit(options: NodeInitRunOptions): Promise<NodeInit
     });
 
     // Must run BEFORE SSH bootstrap / hc registration so cloud-init's lock_passwd: true ('!') does not block pubkey SSH.
-    const unlockShadowCmd = "usermod -p '*' kraal && usermod -p '*' kraal-admin";
+    const incusUsersToUnlock: string[] = [];
+    if (!existingState.kraalShadowUnlocked) incusUsersToUnlock.push('kraal');
+    if (!existingState.adminShadowUnlocked) incusUsersToUnlock.push('kraal-admin');
+    const incusAllShadowUnlocked = incusUsersToUnlock.length === 0;
+    const unlockShadowCmd = incusUsersToUnlock.map((u) => `usermod -p '*' ${u}`).join(' && ');
+    const relockShadowCmd = incusUsersToUnlock.map((u) => `usermod -p '!' ${u}`).join(' && ');
+
     executableSteps.push({
       step: {
         id: 'unlock-shadow-for-pubkey',
         description:
           "Set shadow password field to '*' for kraal and kraal-admin before SSH bootstrap (prevents cloud-init '!' pubkey lockout)",
-        status: existingState.shadowUnlocked ? 'already_satisfied' : 'planned',
-        command: `incus exec ${node} -- sh -c "${unlockShadowCmd}"`,
-        ...(existingState.shadowUnlocked
+        status: incusAllShadowUnlocked ? 'already_satisfied' : 'planned',
+        command: incusAllShadowUnlocked
+          ? `incus exec ${node} -- sh -c "usermod -p '*' kraal && usermod -p '*' kraal-admin"`
+          : `incus exec ${node} -- sh -c "${unlockShadowCmd}"`,
+        ...(incusAllShadowUnlocked
           ? {}
           : {
-              rollbackCommand: `incus exec ${node} -- sh -c "usermod -p '!' kraal && usermod -p '!' kraal-admin"`,
+              rollbackCommand: `incus exec ${node} -- sh -c "${relockShadowCmd}"`,
             }),
-        details: existingState.shadowUnlocked
+        details: incusAllShadowUnlocked
           ? ["Shadow entries for kraal and kraal-admin are already unlocked (not '!')."]
           : [
-              "Runs usermod -p '*' kraal and usermod -p '*' kraal-admin before SSH/hc bootstrap.",
+              `Runs ${unlockShadowCmd} before SSH/hc bootstrap.`,
               'Password authentication remains disabled while public-key authentication succeeds.',
             ],
       },
-      ...(existingState.shadowUnlocked
+      ...(incusAllShadowUnlocked
         ? {}
         : {
             execute: () =>
@@ -770,19 +958,12 @@ export async function runNodeInit(options: NodeInitRunOptions): Promise<NodeInit
             rollback: async () => {
               const res = await runCmd(
                 'incus',
-                [
-                  'exec',
-                  node,
-                  '--',
-                  'sh',
-                  '-c',
-                  "usermod -p '!' kraal && usermod -p '!' kraal-admin",
-                ],
+                ['exec', node, '--', 'sh', '-c', relockShadowCmd],
                 NODE_INIT_TIMEOUTS.rollback,
               );
               return {
                 ok: res.ok,
-                command: `incus exec ${node} -- sh -c "usermod -p '!' kraal && usermod -p '!' kraal-admin"`,
+                command: `incus exec ${node} -- sh -c "${relockShadowCmd}"`,
                 ...(res.error ? { error: res.error } : {}),
               };
             },
@@ -910,9 +1091,23 @@ export async function runNodeInit(options: NodeInitRunOptions): Promise<NodeInit
       const stateProbe = await runner('ssh', [nativeSshTarget, NODE_STATE_PROBE_SCRIPT], {
         timeoutMs: NODE_INIT_TIMEOUTS.probe,
       });
-      if (stateProbe.exitCode === 0) {
-        existingState = parseExistingNodeState(stateProbe.stdout);
+      if (stateProbe.exitCode !== 0) {
+        const detail = redactSecrets(
+          stateProbe.stderr.trim() || stateProbe.stdout.trim() || `exit ${stateProbe.exitCode}`,
+        );
+        return buildErrorResult(
+          node,
+          nodeType,
+          mode,
+          [],
+          {
+            code: 'STATE_PROBE_FAILED',
+            message: `Fail-closed: unable to probe native node "${node}" state (${detail}); refusing to mutate or roll back blindly.`,
+          },
+          warnings,
+        );
       }
+      existingState = parseExistingNodeState(stateProbe.stdout);
     }
 
     const nativeVerifyCmd =
@@ -932,24 +1127,32 @@ export async function runNodeInit(options: NodeInitRunOptions): Promise<NodeInit
       execute: () => runCmd('ssh', [nativeSshTarget, nativeVerifyCmd], NODE_INIT_TIMEOUTS.probe),
     });
 
-    const nativeUnlockCmd = "usermod -p '*' kraal && usermod -p '*' kraal-admin";
+    const nativeUsersToUnlock: string[] = [];
+    if (!existingState.kraalShadowUnlocked) nativeUsersToUnlock.push('kraal');
+    if (!existingState.adminShadowUnlocked) nativeUsersToUnlock.push('kraal-admin');
+    const nativeAllShadowUnlocked = nativeUsersToUnlock.length === 0;
+    const nativeUnlockCmd = nativeUsersToUnlock.map((u) => `usermod -p '*' ${u}`).join(' && ');
+    const nativeRelockCmd = nativeUsersToUnlock.map((u) => `usermod -p '!' ${u}`).join(' && ');
+
     executableSteps.push({
       step: {
         id: 'unlock-shadow-for-pubkey',
         description:
           "Ensure shadow password field is '*' (not '!') for kraal and kraal-admin where applicable before SSH bootstrap",
-        status: existingState.shadowUnlocked ? 'already_satisfied' : 'planned',
-        command: `ssh ${nativeSshTarget} "${nativeUnlockCmd}"`,
-        ...(existingState.shadowUnlocked
+        status: nativeAllShadowUnlocked ? 'already_satisfied' : 'planned',
+        command: nativeAllShadowUnlocked
+          ? `ssh ${nativeSshTarget} "usermod -p '*' kraal && usermod -p '*' kraal-admin"`
+          : `ssh ${nativeSshTarget} "${nativeUnlockCmd}"`,
+        ...(nativeAllShadowUnlocked
           ? {}
           : {
-              rollbackCommand: `ssh ${nativeSshTarget} "usermod -p '!' kraal && usermod -p '!' kraal-admin"`,
+              rollbackCommand: `ssh ${nativeSshTarget} "${nativeRelockCmd}"`,
             }),
-        details: existingState.shadowUnlocked
+        details: nativeAllShadowUnlocked
           ? ["Shadow entries for kraal and kraal-admin are already unlocked (not '!')."]
           : ["Prevents locked-account ('!') rejections during public-key SSH authentication."],
       },
-      ...(existingState.shadowUnlocked
+      ...(nativeAllShadowUnlocked
         ? {}
         : {
             execute: () =>
@@ -957,12 +1160,12 @@ export async function runNodeInit(options: NodeInitRunOptions): Promise<NodeInit
             rollback: async () => {
               const res = await runCmd(
                 'ssh',
-                [nativeSshTarget, "usermod -p '!' kraal && usermod -p '!' kraal-admin"],
+                [nativeSshTarget, nativeRelockCmd],
                 NODE_INIT_TIMEOUTS.rollback,
               );
               return {
                 ok: res.ok,
-                command: `ssh ${nativeSshTarget} "usermod -p '!' kraal && usermod -p '!' kraal-admin"`,
+                command: `ssh ${nativeSshTarget} "${nativeRelockCmd}"`,
                 ...(res.error ? { error: res.error } : {}),
               };
             },
@@ -1030,13 +1233,15 @@ export async function runNodeInit(options: NodeInitRunOptions): Promise<NodeInit
   }
 
   // Register node with local herdr-core (hc) AFTER linger is enabled.
+  const plannedTarget = trimmedTarget || (nodeType === 'incus' ? 'kraal@<vm-ipv4>' : node);
   const plannedHcAddArgs = trimmedVia
     ? buildHcMachineAddArgs({ node, via: trimmedVia })
-    : trimmedTarget
-      ? buildHcMachineAddArgs({ node, target: trimmedTarget })
-      : nodeType === 'incus'
-        ? buildHcMachineAddArgs({ node, target: 'kraal@<vm-ipv4>' })
-        : buildHcMachineAddArgs({ node, target: node });
+    : matchingPrivateKeyPath
+      ? buildHcMachineAddArgs({
+          node,
+          via: buildSshViaCommand(matchingPrivateKeyPath, plannedTarget),
+        })
+      : buildHcMachineAddArgs({ node, target: plannedTarget });
   const plannedHcAddCommand = redactSecrets(`hc ${plannedHcAddArgs.join(' ')}`);
 
   executableSteps.push({
@@ -1057,28 +1262,37 @@ export async function runNodeInit(options: NodeInitRunOptions): Promise<NodeInit
             let hcArgs: string[];
             if (trimmedVia) {
               hcArgs = buildHcMachineAddArgs({ node, via: trimmedVia });
-            } else if (trimmedTarget) {
-              hcArgs = buildHcMachineAddArgs({ node, target: trimmedTarget });
-            } else if (nodeType === 'incus') {
-              const listRes = await runner('incus', ['list', node, '--format', 'json'], {
-                timeoutMs: NODE_INIT_TIMEOUTS.probe,
-              });
-              if (listRes.exitCode !== 0) {
-                return {
-                  ok: false,
-                  error: `Failed to discover IPv4 for Incus VM "${node}" via "incus list ${node} --format json". Pass --target <ssh-target> or --via <command>.`,
-                };
-              }
-              const vmIpv4 = extractIncusVmIpv4(listRes.stdout, node);
-              if (!vmIpv4) {
-                return {
-                  ok: false,
-                  error: `Unable to auto-discover IPv4 address for Incus VM "${node}". Pass --target <ssh-target> or --via <command>.`,
-                };
-              }
-              hcArgs = buildHcMachineAddArgs({ node, target: `kraal@${vmIpv4}` });
             } else {
-              hcArgs = buildHcMachineAddArgs({ node, target: node });
+              let effectiveTarget: string;
+              if (trimmedTarget) {
+                effectiveTarget = trimmedTarget;
+              } else if (nodeType === 'incus') {
+                const listRes = await runner('incus', ['list', node, '--format', 'json'], {
+                  timeoutMs: NODE_INIT_TIMEOUTS.probe,
+                });
+                if (listRes.exitCode !== 0) {
+                  return {
+                    ok: false,
+                    error: `Failed to discover IPv4 for Incus VM "${node}" via "incus list ${node} --format json". Pass --target <ssh-target> or --via <command>.`,
+                  };
+                }
+                const vmIpv4 = extractIncusVmIpv4(listRes.stdout, node);
+                if (!vmIpv4) {
+                  return {
+                    ok: false,
+                    error: `Unable to auto-discover IPv4 address for Incus VM "${node}". Pass --target <ssh-target> or --via <command>.`,
+                  };
+                }
+                effectiveTarget = `kraal@${vmIpv4}`;
+              } else {
+                effectiveTarget = node;
+              }
+              hcArgs = matchingPrivateKeyPath
+                ? buildHcMachineAddArgs({
+                    node,
+                    via: buildSshViaCommand(matchingPrivateKeyPath, effectiveTarget),
+                  })
+                : buildHcMachineAddArgs({ node, target: effectiveTarget });
             }
             return runCmd('hc', hcArgs, NODE_INIT_TIMEOUTS.hcMachineAdd);
           },

@@ -13,6 +13,7 @@ import {
   DEFAULT_SYNC_STEP_TIMEOUT_MS,
   DEFAULT_SYNC_TOTAL_TIMEOUT_MS,
   NODE_SYNC_ERROR_CODES,
+  buildPostApplyVerifyScript,
   buildSafetyProbeScript,
   buildVersionProbeScript,
   compareSemver,
@@ -1101,6 +1102,231 @@ describe('E4-22 remediation contracts (node sync, profile, registry, rollback)',
         'Read',
         'Edit',
       ]);
+    });
+  });
+
+  describe('7. E4-22 r2 surgical fixes: statusline --version, post-apply verify fail-closed, telemetry rollback', () => {
+    it('executes the real scripts/telemetry/kraal-telemetry-statusline --version and -v scripts and gets v0.1.0 with exit 0', () => {
+      const scriptPath = join(process.cwd(), 'scripts', 'telemetry', 'kraal-telemetry-statusline');
+      const vLong = spawnSync(scriptPath, ['--version'], {
+        encoding: 'utf8',
+        input: '',
+        timeout: 5_000,
+      });
+      expect(vLong.status).toBe(0);
+      expect(vLong.stdout.trim()).toBe('v0.1.0');
+
+      const vShort = spawnSync(scriptPath, ['-v'], {
+        encoding: 'utf8',
+        input: '',
+        timeout: 5_000,
+      });
+      expect(vShort.status).toBe(0);
+      expect(vShort.stdout.trim()).toBe('v0.1.0');
+    });
+
+    it('buildPostApplyVerifyScript exits non-zero in real sh -c when systemctl is-active fails or settings.json is corrupt, triggering rollback', async () => {
+      const root = makeTempDir();
+      const homeDir = join(root, 'home');
+      const binDir = join(root, 'bin');
+      const claudeSettings = join(homeDir, '.claude', 'settings.json');
+      const agySettings = join(homeDir, '.gemini', 'antigravity-cli', 'settings.json');
+      mkdirSync(binDir, { recursive: true });
+      mkdirSync(join(homeDir, '.claude'), { recursive: true });
+      mkdirSync(join(homeDir, '.gemini', 'antigravity-cli'), { recursive: true });
+      writeFileSync(claudeSettings, '{"disableClaudeAiConnectors":true}\n', 'utf8');
+      writeFileSync(agySettings, '{}\n', 'utf8');
+
+      // Fake failing systemctl on PATH
+      const fakeSystemctl = join(binDir, 'systemctl');
+      writeFileSync(fakeSystemctl, '#!/bin/sh\nexit 3\n', 'utf8');
+      chmodSync(fakeSystemctl, 0o755);
+
+      const script = buildPostApplyVerifyScript({
+        cookoutMode: 'npm',
+        cookoutBinary: 'cookout',
+        cookoutService: 'cookout-runner.service',
+        parallelWorkDir: join(root, 'pw'),
+        storeDir: join(root, 'store'),
+        syncedRepoDirs: [],
+        claudeSettingsPath: claudeSettings,
+        agySettingsPath: agySettings,
+      });
+
+      // Case A: systemctl is-active fails -> script MUST exit non-zero (must NOT be masked by later `;`)
+      const failedSvcRes = spawnSync('sh', ['-c', script], {
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          HOME: homeDir,
+          PATH: `${binDir}:${process.env['PATH'] ?? ''}`,
+        },
+      });
+      expect(failedSvcRes.status).not.toBe(0);
+
+      // Case B: systemctl succeeds, but settings.json is corrupt -> script MUST exit non-zero
+      writeFileSync(fakeSystemctl, '#!/bin/sh\nexit 0\n', 'utf8');
+      chmodSync(fakeSystemctl, 0o755);
+      writeFileSync(claudeSettings, '{corrupt json', 'utf8');
+
+      const corruptJsonRes = spawnSync('sh', ['-c', script], {
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          HOME: homeDir,
+          PATH: `${binDir}:${process.env['PATH'] ?? ''}`,
+        },
+      });
+      expect(corruptJsonRes.status).not.toBe(0);
+
+      // End-to-end: runNodeSync executing the real verify script against failing systemctl triggers rollback (ok: false)
+      writeFileSync(claudeSettings, '{"disableClaudeAiConnectors":true}\n', 'utf8');
+      writeFileSync(fakeSystemctl, '#!/bin/sh\nexit 3\n', 'utf8');
+      chmodSync(fakeSystemctl, 0o755);
+
+      let rolledBack = false;
+      const hc: HcRunner = {
+        machineLs: vi.fn(async () =>
+          okExec(machinesJson([{ name: 'node-1', state: 'connected' }])),
+        ),
+        execOnNode: vi.fn(async (_node, args) => {
+          const cmd = args[2] ?? '';
+          if (cmd.includes('KRAALCTL_VERSION=')) {
+            return okExec(buildProbeStdout({ COOKOUT_VERSION: 'v0.28.0' }));
+          }
+          if (cmd.includes('epicsReadable')) {
+            return okExec(JSON.stringify(buildSafeSnapshot()));
+          }
+          if (cmd.includes('VERIFY_KRAALCTL_VER=')) {
+            const realRes = spawnSync('sh', ['-c', cmd], {
+              encoding: 'utf8',
+              env: {
+                ...process.env,
+                HOME: homeDir,
+                PATH: `${binDir}:${process.env['PATH'] ?? ''}`,
+              },
+            });
+            return {
+              stdout: realRes.stdout,
+              stderr: realRes.stderr,
+              exitCode: realRes.status ?? 1,
+              durationMs: 5,
+            };
+          }
+          if (cmd.includes("npm install -g '@ai-hero/cookout@0.28.0'")) {
+            rolledBack = true;
+            return okExec('ok');
+          }
+          return okExec('ok');
+        }),
+      };
+
+      const report = await runNodeSync(hc, {
+        node: 'node-1',
+        all: false,
+        apply: true,
+        allowIdleAgents: false,
+        json: true,
+        nodeConfigs: {
+          'node-1': {
+            claudeSettingsPath: claudeSettings,
+            agySettingsPath: agySettings,
+          },
+        },
+      });
+
+      expect(report.ok).toBe(false);
+      expect(report.error?.code).toBe(NODE_SYNC_ERROR_CODES.SYNC_VERIFY_FAILED);
+      expect(rolledBack).toBe(true);
+      expect(report.applyResults?.[0]?.rollback?.attempted).toBe(true);
+      expect(report.applyResults?.[0]?.rollback?.succeeded).toBe(true);
+    });
+
+    it('backs up and restores telemetry collector binaries (statusline, collect, gc) on rollback when telemetry was mutated', async () => {
+      const root = makeTempDir();
+      const homeDir = join(root, 'home');
+      const telBinDir = join(root, 'telemetry-bin');
+      mkdirSync(homeDir, { recursive: true });
+      mkdirSync(telBinDir, { recursive: true });
+
+      const statuslinePath = join(telBinDir, 'kraal-telemetry-statusline');
+      const collectPath = join(telBinDir, 'kraal-telemetry-collect');
+      const gcPath = join(telBinDir, 'kraal-telemetry-gc');
+      writeFileSync(statuslinePath, '#!/bin/sh\necho old-statusline\n', 'utf8');
+      writeFileSync(collectPath, '#!/bin/sh\necho old-collect\n', 'utf8');
+      chmodSync(statuslinePath, 0o755);
+      chmodSync(collectPath, 0o755);
+      // gcPath intentionally absent before sync so rollback should remove any newly written gc binary
+
+      const env = {
+        ...process.env,
+        HOME: homeDir,
+        KRAAL_TELEMETRY_BIN_DIR: telBinDir,
+      };
+
+      const hc: HcRunner = {
+        machineLs: vi.fn(async () =>
+          okExec(machinesJson([{ name: 'node-1', state: 'connected' }])),
+        ),
+        execOnNode: vi.fn(async (_node, args) => {
+          const cmd = args[2] ?? '';
+          if (cmd.includes('KRAALCTL_VERSION=')) {
+            return okExec(buildProbeStdout({ TELEMETRY_COLLECTOR_VERSION: 'v0.0.1' }));
+          }
+          if (cmd.includes('epicsReadable')) {
+            return okExec(JSON.stringify(buildSafeSnapshot()));
+          }
+          if (cmd.includes('telemetry-bin') && cmd.includes('claude-settings.absent')) {
+            // Execute real snapshot command
+            const snapRes = spawnSync('sh', ['-c', cmd], { encoding: 'utf8', env });
+            return {
+              stdout: snapRes.stdout,
+              stderr: snapRes.stderr,
+              exitCode: snapRes.status ?? 1,
+              durationMs: 5,
+            };
+          }
+          if (cmd.includes('scripts/telemetry/install.sh')) {
+            // Simulate mutating all 3 telemetry binaries
+            writeFileSync(statuslinePath, '#!/bin/sh\necho new-statusline\n', 'utf8');
+            writeFileSync(collectPath, '#!/bin/sh\necho new-collect\n', 'utf8');
+            writeFileSync(gcPath, '#!/bin/sh\necho new-gc\n', 'utf8');
+            return okExec('ok');
+          }
+          if (cmd.includes('VERIFY_KRAALCTL_VER=')) {
+            return { stdout: '', stderr: 'post-apply verify failed', exitCode: 1, durationMs: 5 };
+          }
+          if (cmd.includes('kraal-telemetry-gc') && cmd.includes('chmod 0755')) {
+            // Execute real telemetry rollback command
+            const rbRes = spawnSync('sh', ['-c', cmd], { encoding: 'utf8', env });
+            return {
+              stdout: rbRes.stdout,
+              stderr: rbRes.stderr,
+              exitCode: rbRes.status ?? 1,
+              durationMs: 5,
+            };
+          }
+          return okExec('ok');
+        }),
+      };
+
+      const report = await runNodeSync(hc, {
+        node: 'node-1',
+        all: false,
+        apply: true,
+        allowIdleAgents: false,
+        json: true,
+      });
+
+      expect(report.ok).toBe(false);
+      expect(report.error?.code).toBe(NODE_SYNC_ERROR_CODES.SYNC_VERIFY_FAILED);
+      expect(report.applyResults?.[0]?.rollback?.attempted).toBe(true);
+      expect(report.applyResults?.[0]?.rollback?.succeeded).toBe(true);
+
+      // Original binaries restored and newly added gc binary removed!
+      expect(readFileSync(statuslinePath, 'utf8')).toContain('old-statusline');
+      expect(readFileSync(collectPath, 'utf8')).toContain('old-collect');
+      expect(() => readFileSync(gcPath, 'utf8')).toThrow();
     });
   });
 });

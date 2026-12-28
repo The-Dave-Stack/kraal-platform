@@ -271,7 +271,25 @@ function getUfwRuleLines(ufwStatusOutput: string): string[] {
 
 const LOOPBACK_DNS_STUB_HOSTS = new Set(['127.0.0.53', '127.0.0.54', '127.0.0.1', '[::1]', '::1']);
 
-export function hasRealPort53Conflict(ssOutput: string): boolean {
+export function extractIncusBridgeIpv4(networkShowOutput: string): string | null {
+  const match = /^\s*ipv4\.address:\s*([0-9]{1,3}(?:\.[0-9]{1,3}){3})(?:\/\d+)?\b/m.exec(
+    networkShowOutput,
+  );
+  return match?.[1] ?? null;
+}
+
+export interface Port53ConflictOptions {
+  ignoredHosts?: ReadonlySet<string> | readonly string[];
+  bridgeName?: string;
+}
+
+export function hasRealPort53Conflict(ssOutput: string, options?: Port53ConflictOptions): boolean {
+  const ignoredHosts =
+    options?.ignoredHosts instanceof Set
+      ? options.ignoredHosts
+      : new Set(options?.ignoredHosts ?? []);
+  const ignoredBridgeName = options?.bridgeName;
+
   const lines = ssOutput
     .split(/\r?\n/)
     .map((line) => line.trim())
@@ -283,7 +301,10 @@ export function hasRealPort53Conflict(ssOutput: string): boolean {
     const localAddrPort = cols.length >= 4 ? cols[3]! : line;
     const withoutPort = localAddrPort.replace(/:53$/, '');
     const hostPart = withoutPort.replace(/%[^:\]]+$/, '');
-    if (LOOPBACK_DNS_STUB_HOSTS.has(hostPart)) {
+    if (LOOPBACK_DNS_STUB_HOSTS.has(hostPart) || ignoredHosts.has(hostPart)) {
+      continue;
+    }
+    if (ignoredBridgeName && withoutPort.endsWith(`%${ignoredBridgeName}`)) {
       continue;
     }
     if (
@@ -562,9 +583,14 @@ export async function runHostPrepare(
     runner('ss', ['-tlnpH', 'sport = :53']),
   ]);
   const bridgeExists = bridgeCheck.exitCode === 0;
+  const bridgeIpv4 = bridgeExists ? extractIncusBridgeIpv4(bridgeCheck.stdout) : null;
+  const port53Options: Port53ConflictOptions = {
+    ...(bridgeIpv4 ? { ignoredHosts: [bridgeIpv4] } : {}),
+    ...(bridgeExists ? { bridgeName } : {}),
+  };
   const port53Occupied =
-    (udp53.exitCode === 0 && hasRealPort53Conflict(udp53.stdout)) ||
-    (tcp53.exitCode === 0 && hasRealPort53Conflict(tcp53.stdout));
+    (udp53.exitCode === 0 && hasRealPort53Conflict(udp53.stdout, port53Options)) ||
+    (tcp53.exitCode === 0 && hasRealPort53Conflict(tcp53.stdout, port53Options));
 
   if (port53Occupied) {
     warnings.push(

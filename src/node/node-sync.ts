@@ -1417,7 +1417,7 @@ async function probeNodeDrift(
 
 interface RollbackItem {
   id: string;
-  domain: 'configs' | 'units' | 'plugins' | 'kraalctl' | 'cookout';
+  domain: 'configs' | 'units' | 'plugins' | 'kraalctl' | 'cookout' | 'telemetry';
   command: string;
   remediationHint: string;
 }
@@ -1458,6 +1458,12 @@ function buildRollbackItems(
       domain: 'configs',
       command: `if [ -f "${backupDir}/claude-settings.json" ]; then cp -f "${backupDir}/claude-settings.json" ${claudePath} || exit 1; elif [ -f "${backupDir}/claude-settings.absent" ]; then rm -f ${claudePath} || exit 1; fi; if [ -f "${backupDir}/agy-settings.json" ]; then cp -f "${backupDir}/agy-settings.json" ${agyPath} || exit 1; elif [ -f "${backupDir}/agy-settings.absent" ]; then rm -f ${agyPath} || exit 1; fi`,
       remediationHint: `Manually restore Claude and agy settings.json from ${normalizeHomePath(backupDir)} on the node.`,
+    },
+    {
+      id: 'rollback-telemetry',
+      domain: 'telemetry',
+      command: `_tc_dir="\${KRAAL_TELEMETRY_BIN_DIR:-\${XDG_DATA_HOME:-$HOME/.local/share}/kraal/telemetry/bin}"; mkdir -p "$_tc_dir" && for _b in kraal-telemetry-statusline kraal-telemetry-collect kraal-telemetry-gc; do if [ -f "${backupDir}/telemetry-bin/$_b" ]; then cp -f "${backupDir}/telemetry-bin/$_b" "$_tc_dir/$_b" && chmod 0755 "$_tc_dir/$_b" || exit 1; elif [ -f "${backupDir}/telemetry-bin/$_b.absent" ]; then rm -f "$_tc_dir/$_b" || exit 1; fi; done`,
+      remediationHint: `Restore telemetry collector binaries (kraal-telemetry-statusline, kraal-telemetry-collect, kraal-telemetry-gc) from ${normalizeHomePath(backupDir)}/telemetry-bin on the node.`,
     },
     {
       id: 'rollback-cookout',
@@ -1626,31 +1632,49 @@ async function executeFullRollback(
   };
 }
 
-function buildPostApplyVerifyScript(config: ResolvedNodeConfig): string {
+export function buildPostApplyVerifyScript(config: ProbeScriptNodeConfig): string {
+  const cookoutMode = config.cookoutMode ?? DEFAULT_COOKOUT_MODE;
   const cookoutBin = shellBinExpr(config.cookoutBinary);
   const cookoutSvc = shellQuote(config.cookoutService);
   const pwDir = shellPathExpr(config.parallelWorkDir);
   const claudePath = shellPathExpr(config.claudeSettingsPath);
   const agyPath = shellPathExpr(config.agySettingsPath);
 
-  const checks: string[] = [
-    `node -e 'const fs=require("fs");for(const p of process.argv.slice(1)){if(fs.existsSync(p))JSON.parse(fs.readFileSync(p,"utf8"));}' ${claudePath} ${agyPath}`,
+  const lines: string[] = [
+    'set -e',
+    `node -e 'const fs=require("fs");for(const p of process.argv.slice(1)){if(fs.existsSync(p)){const d=JSON.parse(fs.readFileSync(p,"utf8"));if(!d||typeof d!=="object"||Array.isArray(d))process.exit(1);}}' ${claudePath} ${agyPath} || exit 1`,
   ];
-  if (config.cookoutMode === 'npm') {
-    checks.push(`systemctl --user is-active ${cookoutSvc} >/dev/null 2>&1`);
+  if (cookoutMode === 'npm') {
+    lines.push(`systemctl --user is-active ${cookoutSvc} >/dev/null 2>&1 || exit 1`);
   }
 
-  return [
-    checks.join(' && '),
+  lines.push(
     'printf "VERIFY_KRAALCTL_VER=%s\\n" "$(kraalctl --version 2>/dev/null | head -n 1)"',
-    `if [ -d ${pwDir}/.git ]; then _pw_ver=$(git -C ${pwDir} describe --tags --exact-match 2>/dev/null || git -C ${pwDir} rev-parse HEAD 2>/dev/null); elif [ -f ${pwDir}/VERSION ]; then _pw_ver=$(head -n 1 ${pwDir}/VERSION 2>/dev/null); else _pw_ver=""; fi`,
+    `if [ -d ${pwDir}/.git ]; then`,
+    `  _pw_ver=$(git -C ${pwDir} describe --tags --exact-match 2>/dev/null || git -C ${pwDir} rev-parse HEAD 2>/dev/null || true)`,
+    `elif [ -f ${pwDir}/VERSION ]; then`,
+    `  _pw_ver=$(head -n 1 ${pwDir}/VERSION 2>/dev/null || true)`,
+    'else',
+    '  _pw_ver=""',
+    'fi',
     'printf "VERIFY_PW_VER=%s\\n" "$_pw_ver"',
-    '_tc_bin="${KRAAL_TELEMETRY_BIN_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/kraal/telemetry/bin}/kraal-telemetry-statusline"; [ ! -x "$_tc_bin" ] && _tc_bin="$HOME/.local/bin/kraal-telemetry-statusline"; if [ -x "$_tc_bin" ]; then _tc_ver=$("$_tc_bin" --version 2>/dev/null | head -n 1); else _tc_ver=""; fi',
+    '_tc_bin="${KRAAL_TELEMETRY_BIN_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/kraal/telemetry/bin}/kraal-telemetry-statusline"',
+    'if [ ! -x "$_tc_bin" ]; then _tc_bin="$HOME/.local/bin/kraal-telemetry-statusline"; fi',
+    'if [ -x "$_tc_bin" ]; then',
+    '  _tc_ver=$("$_tc_bin" --version 2>/dev/null | head -n 1 || true)',
+    'else',
+    '  _tc_ver=""',
+    'fi',
     'printf "VERIFY_TC_VER=%s\\n" "$_tc_ver"',
-    ...(config.cookoutMode === 'npm'
-      ? [`printf "VERIFY_COOKOUT_VER=%s\\n" "$(${cookoutBin} --version 2>/dev/null | head -n 1)"`]
-      : []),
-  ].join(' && ');
+  );
+
+  if (cookoutMode === 'npm') {
+    lines.push(
+      `printf "VERIFY_COOKOUT_VER=%s\\n" "$(${cookoutBin} --version 2>/dev/null | head -n 1)"`,
+    );
+  }
+
+  return lines.join('\n');
 }
 
 async function applySyncToNode(
@@ -1747,8 +1771,10 @@ async function applySyncToNode(
   const snapshotParts = [
     `mkdir -p "${backupDir}"`,
     `rm -f "${backupDir}/claude-settings.json" "${backupDir}/claude-settings.absent" "${backupDir}/agy-settings.json" "${backupDir}/agy-settings.absent"`,
+    `rm -rf "${backupDir}/telemetry-bin" && mkdir -p "${backupDir}/telemetry-bin"`,
     `if [ -f ${claudePath} ]; then cp -f ${claudePath} "${backupDir}/claude-settings.json"; else : > "${backupDir}/claude-settings.absent"; fi`,
     `if [ -f ${agyPath} ]; then cp -f ${agyPath} "${backupDir}/agy-settings.json"; else : > "${backupDir}/agy-settings.absent"; fi`,
+    `{ _tc_dir="\${KRAAL_TELEMETRY_BIN_DIR:-\${XDG_DATA_HOME:-$HOME/.local/share}/kraal/telemetry/bin}"; for _b in kraal-telemetry-statusline kraal-telemetry-collect kraal-telemetry-gc; do if [ -f "$_tc_dir/$_b" ]; then cp -f "$_tc_dir/$_b" "${backupDir}/telemetry-bin/$_b" || exit 1; else : > "${backupDir}/telemetry-bin/$_b.absent"; fi; done; }`,
     `git -C ${pwDir} rev-parse HEAD > "${backupDir}/parallel-work.ref" 2>/dev/null || true`,
     `command -v kraalctl >/dev/null 2>&1 && cp -f "$(command -v kraalctl)" "${backupDir}/kraalctl.bin" || true`,
   ];
@@ -1864,8 +1890,8 @@ async function applySyncToNode(
       description: `Sync telemetry collector to pinned version ${targets.telemetryCollector}`,
       needed: componentByName.get('telemetry-collector')?.status !== 'upToDate',
       command: `_kbin=$(command -v kraalctl 2>/dev/null) && _kreal=$(readlink -f "$_kbin" 2>/dev/null || printf "%s" "$_kbin") && _pkg_root=$(dirname "$(dirname "$(dirname "$_kreal")")") && _installer="$_pkg_root/scripts/telemetry/install.sh"; if [ ! -f "$_installer" ]; then _npm_root=$(npm root -g 2>/dev/null || true); _installer="$_npm_root/kraalctl/scripts/telemetry/install.sh"; fi; test -f "$_installer" && command -v bash >/dev/null 2>&1 && bash "$_installer"`,
-      rollbackCommand: rollbackByDomain.get('configs')!.command,
-      rollbackDomains: ['configs'],
+      rollbackCommand: `${rollbackByDomain.get('telemetry')!.command} && ${rollbackByDomain.get('configs')!.command}`,
+      rollbackDomains: ['telemetry', 'configs'],
     },
     {
       id: 'sync-cookout',

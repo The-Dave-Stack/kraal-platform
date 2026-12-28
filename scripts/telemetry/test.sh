@@ -16,6 +16,11 @@ run() { "$T/bin/$1" -c 'echo $$ > "$2"; bash -c "\"$1\" $3; exit \$?"; r=$?; [ -
 AGY='{"model":{"display_name":"M"},"email":"someone@example.com","conversation_id":"abcdef12-3456","cwd":"/home/someone/x","agent_state":"working","context_window":{"context_window_size":1000,"total_input_tokens":250,"used_percentage":25},"quota":{"gemini-5h":{"remaining_fraction":0.9,"reset_time":"2026-12-26T20:00:00.5Z"}}}'
 CLA='{"model":{"display_name":"C"},"session_id":"99999999-aaaa","context_window":{"context_window_size":1000,"total_input_tokens":200,"used_percentage":50},"rate_limits":{"five_hour":{"used_percentage":7,"resets_at":1798309322}}}'
 
+ok "statusline --version prints v0.1.0" "$("$SL" --version </dev/null)" "v0.1.0"
+"$SL" --version </dev/null >/dev/null; ok "statusline --version exits 0" "$?" 0
+ok "statusline -v prints v0.1.0" "$("$SL" -v </dev/null)" "v0.1.0"
+"$SL" -v </dev/null >/dev/null; ok "statusline -v exits 0" "$?" 0
+
 ok "own line" "$(printf '%s' "$AGY" | run agy)" "M · ctx 25%"
 wait_file
 ok "agy, point = window: unknown" "$(jq -c '[.windowPercent,.compactPercent,.usedTokens,.windowTokens]' "$F")" '[25,null,250,1000]'

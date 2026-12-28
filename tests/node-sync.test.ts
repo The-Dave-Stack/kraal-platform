@@ -605,12 +605,13 @@ describe('full rollback and rollback-failure reporting (E4-13)', () => {
     expect(applyRes?.rollback).toBeDefined();
     expect(applyRes?.rollback?.attempted).toBe(true);
     expect(applyRes?.rollback?.succeeded).toBe(true);
-    expect(applyRes?.rollback?.commands).toHaveLength(5);
+    expect(applyRes?.rollback?.commands).toHaveLength(6);
     expect(applyRes?.rollback?.errors).toBeUndefined();
 
-    // Verify all 5 rollback domains executed: configs, units, plugins, kraalctl, cookout
+    // Verify all 6 rollback domains executed: configs, telemetry, cookout, units, plugins, kraalctl
     const rollbackJoined = (applyRes?.rollback?.commands ?? []).join('\n');
     expect(rollbackJoined).toContain('claude-settings.json');
+    expect(rollbackJoined).toContain('kraal-telemetry-statusline');
     expect(rollbackJoined).toContain('cookout-runner.service');
     expect(rollbackJoined).toContain('v0.22.0');
     expect(rollbackJoined).toContain('kraalctl@v0.0.9');
@@ -667,7 +668,7 @@ describe('full rollback and rollback-failure reporting (E4-13)', () => {
     const rollback = report.applyResults?.[0]?.rollback;
     expect(rollback?.attempted).toBe(true);
     expect(rollback?.succeeded).toBe(false);
-    expect(rollback?.commands).toHaveLength(5);
+    expect(rollback?.commands).toHaveLength(6);
     expect(rollback?.errors).toHaveLength(2);
     expect(rollback?.errors?.join('\n')).toContain('rollback-units');
     expect(rollback?.errors?.join('\n')).toContain('rollback-kraalctl');
