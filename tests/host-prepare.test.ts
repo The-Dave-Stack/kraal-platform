@@ -7,6 +7,7 @@ import {
   formatHostPrepareHuman,
   formatHostPrepareJson,
   runHostPrepare,
+  sanitizeHostText,
 } from '../src/node/host-prepare.js';
 import type { LocalCommandResult, LocalCommandRunner } from '../src/node/host-prepare.js';
 
@@ -365,5 +366,33 @@ describe('host prepare (E4-04, E4-05)', () => {
     expect(serialized).not.toContain('/home/alice');
     expect(serialized).not.toContain('192.168.44.55');
     expect(serialized).not.toContain('ghp_1234567890abcdefghij');
+  });
+
+  it('delegates sanitizeHostText to redactSecrets while preserving only exact RFC1918_CIDRS', () => {
+    const raw = [
+      'deny 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16',
+      'tokens gho_oauthToken123 ghu_userToken456 sk-short12345',
+      'ipv6 2001:db8::42 fe80::1',
+      'host alice@internal.example.com and 110.0.0.0/8 and 10.0.0.0/80',
+      'key /home/alice/.ssh/id_ed25519',
+    ].join(' | ');
+
+    const sanitized = sanitizeHostText(raw);
+    for (const cidr of RFC1918_CIDRS) {
+      expect(sanitized).toContain(cidr);
+    }
+    expect(sanitized).not.toContain('gho_oauthToken123');
+    expect(sanitized).not.toContain('ghu_userToken456');
+    expect(sanitized).not.toContain('sk-short12345');
+    expect(sanitized).not.toContain('2001:db8::42');
+    expect(sanitized).not.toContain('fe80::1');
+    expect(sanitized).not.toContain('alice@internal.example.com');
+    expect(sanitized).not.toContain('110.0.0.0');
+    expect(sanitized).not.toContain('id_ed25519');
+    expect(sanitized).not.toContain('/home/alice');
+    expect(sanitized).toContain('[REDACTED_TOKEN]');
+    expect(sanitized).toContain('[REDACTED_IP]');
+    expect(sanitized).toContain('[REDACTED_HOST]');
+    expect(sanitized).toContain('[REDACTED_KEY_PATH]');
   });
 });

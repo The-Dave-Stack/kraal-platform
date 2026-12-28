@@ -385,4 +385,50 @@ describe('node init (E4-06, E4-07, E4-08)', () => {
       c2.some((c) => c.command === 'incus' && c.args.join(' ') === 'delete -f partial-vm-2'),
     ).toBe(true);
   });
+
+  it('redacts gho_/ghu_, short sk-, IPv6, user@host, and .ssh key paths via canonical redactSecrets and sanitizes INVALID_NODE_TYPE', async () => {
+    const { runner } = createMockRunner({
+      'hc machine add --name secret-vm --install': {
+        stdout: '',
+        stderr:
+          'failed for bob@host.example.com at 2001:db8::99 using /home/bob/.ssh/id_ed25519 with gho_abc12345 ghu_xyz67890 sk-short12345',
+        exitCode: 1,
+      },
+    });
+
+    const res = await runNodeInit({
+      node: 'secret-vm',
+      type: 'incus',
+      apply: true,
+      nodesFile,
+      runner,
+    });
+    expect(res.ok).toBe(false);
+    const out = formatNodeInitJson(res) + formatNodeInitHuman(res);
+    expect(out).not.toContain('bob@host.example.com');
+    expect(out).not.toContain('2001:db8::99');
+    expect(out).not.toContain('id_ed25519');
+    expect(out).not.toContain('gho_abc12345');
+    expect(out).not.toContain('ghu_xyz67890');
+    expect(out).not.toContain('sk-short12345');
+    expect(out).toContain('[REDACTED_TOKEN]');
+    expect(out).toContain('[REDACTED_IP]');
+    expect(out).toContain('[REDACTED_HOST]');
+    expect(out).toContain('[REDACTED_KEY_PATH]');
+
+    // INVALID_NODE_TYPE must sanitize target AND return empty operatorInstructions
+    const badTypeRes = await runNodeInit({
+      node: 'alice@192.168.77.88',
+      type: 'docker' as unknown as 'incus',
+      apply: false,
+      nodesFile,
+      runner,
+    });
+    expect(badTypeRes.ok).toBe(false);
+    expect(badTypeRes.error?.code).toBe('INVALID_NODE_TYPE');
+    expect(badTypeRes.operatorInstructions).toEqual([]);
+    const badTypeOut = formatNodeInitJson(badTypeRes) + formatNodeInitHuman(badTypeRes);
+    expect(badTypeOut).not.toContain('192.168.77.88');
+    expect(badTypeOut).not.toContain('alice@');
+  });
 });

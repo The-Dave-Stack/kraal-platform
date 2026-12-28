@@ -379,8 +379,10 @@ export function buildVersionProbeScript(config: ResolvedNodeConfig): string {
     '  _pw_ver=""',
     'fi',
     'printf "PARALLEL_WORK_VERSION=%s\\n" "$_pw_ver"',
-    'if [ -x "$HOME/.local/bin/kraal-telemetry-statusline" ]; then',
-    '  _tc_ver=$("$HOME/.local/bin/kraal-telemetry-statusline" --version 2>/dev/null | head -n 1)',
+    '_tc_bin="${KRAAL_TELEMETRY_BIN_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/kraal/telemetry/bin}/kraal-telemetry-statusline"',
+    '[ ! -x "$_tc_bin" ] && _tc_bin="$HOME/.local/bin/kraal-telemetry-statusline"',
+    'if [ -x "$_tc_bin" ]; then',
+    '  _tc_ver=$("$_tc_bin" --version 2>/dev/null | head -n 1)',
     '  [ -z "$_tc_ver" ] && _tc_ver="v0.1.0"',
     'else',
     '  _tc_ver=""',
@@ -414,20 +416,24 @@ export function buildSafetyProbeScript(config: ResolvedNodeConfig): string {
     'const tidRe = /^[A-Za-z0-9_-]{1,64}$/;',
     'const result = { epicsReadable: true, epics: [], agentsReadable: true, agents: [], reposReadable: true, repos: [] };',
     'try {',
-    '  if (storeDir && fs.existsSync(storeDir)) {',
-    '    const walk = (dir) => {',
-    '      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {',
-    '        const full = path.join(dir, entry.name);',
-    '        if (entry.isDirectory()) walk(full);',
-    '        else if (entry.isFile() && entry.name === "STATE.md") {',
-    '          const raw = fs.readFileSync(full, "utf8");',
-    '          const m = /^Status:\\s*([A-Za-z_-]+)/mi.exec(raw);',
-    '          const epicMatch = /^Epic:\\s*([^\\r\\n]+)/mi.exec(raw);',
-    '          result.epics.push({ name: epicMatch ? epicMatch[1].trim() : path.basename(path.dirname(full)), status: m ? m[1].trim().toUpperCase() : "UNKNOWN" });',
+    '  if (storeDir) {',
+    '    let storeExists = false;',
+    '    try { fs.statSync(storeDir); storeExists = true; } catch (e) { if (!e || e.code !== "ENOENT") throw e; }',
+    '    if (storeExists) {',
+    '      const walk = (dir) => {',
+    '        for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {',
+    '          const full = path.join(dir, entry.name);',
+    '          if (entry.isDirectory()) walk(full);',
+    '          else if (entry.isFile() && entry.name === "STATE.md") {',
+    '            const raw = fs.readFileSync(full, "utf8");',
+    '            const m = /^Status:\\s*([A-Za-z_-]+)/mi.exec(raw);',
+    '            const epicMatch = /^Epic:\\s*([^\\r\\n]+)/mi.exec(raw);',
+    '            result.epics.push({ name: epicMatch ? epicMatch[1].trim() : path.basename(path.dirname(full)), status: m ? m[1].trim().toUpperCase() : "UNKNOWN" });',
+    '          }',
     '        }',
-    '      }',
-    '    };',
-    '    walk(storeDir);',
+    '      };',
+    '      walk(storeDir);',
+    '    }',
     '  }',
     '} catch {',
     '  result.epicsReadable = false;',
@@ -439,29 +445,97 @@ export function buildSafetyProbeScript(config: ResolvedNodeConfig): string {
     '    const parsed = JSON.parse(ls.stdout || "[]");',
     '    const items = Array.isArray(parsed) ? parsed : (Array.isArray(parsed.terminals) ? parsed.terminals : []);',
     '    const liveItems = items.filter((t) => t && typeof t === "object" && t.state === "live");',
+    '    const procMap = new Map();',
+    '    const childrenMap = new Map();',
+    '    if (liveItems.length > 0) {',
+    '      let entries = [];',
+    '      try { entries = fs.readdirSync("/proc"); } catch {}',
+    '      for (const entryName of entries) {',
+    '        if (!/^\\d+$/.test(entryName)) continue;',
+    '        const pid = Number(entryName);',
+    '        try {',
+    '          const s = fs.readFileSync(`/proc/${pid}/stat`, "utf8");',
+    '          const lp = s.indexOf("(");',
+    '          const rp = s.lastIndexOf(")");',
+    '          if (lp < 0 || rp <= lp) continue;',
+    '          const comm = s.slice(lp + 1, rp);',
+    '          const rest = s.slice(rp + 2).split(" ");',
+    '          const ppid = Number(rest[1]);',
+    '          if (!Number.isSafeInteger(ppid)) continue;',
+    '          procMap.set(pid, { pid, comm, ppid });',
+    '          let kids = childrenMap.get(ppid);',
+    '          if (!kids) { kids = []; childrenMap.set(ppid, kids); }',
+    '          kids.push(pid);',
+    '        } catch {}',
+    '      }',
+    '    }',
+    '    const isEngine = (c) => c === "claude" || c === "agy";',
+    '    const findAgent = (rootPid, fgPid) => {',
+    '      const seen = new Set();',
+    '      if (Number.isSafeInteger(fgPid) && fgPid > 0) {',
+    '        let cur = fgPid;',
+    '        while (cur > 1 && !seen.has(cur)) {',
+    '          seen.add(cur);',
+    '          const info = procMap.get(cur);',
+    '          if (!info) break;',
+    '          if (isEngine(info.comm)) return info;',
+    '          if (cur === rootPid) break;',
+    '          cur = info.ppid;',
+    '        }',
+    '      }',
+    '      if (!Number.isSafeInteger(rootPid) || rootPid <= 0) return null;',
+    '      const queue = [rootPid];',
+    '      const visited = new Set([rootPid]);',
+    '      while (queue.length > 0) {',
+    '        const p = queue.shift();',
+    '        const info = procMap.get(p);',
+    '        if (info && isEngine(info.comm)) return info;',
+    '        const kids = childrenMap.get(p) || [];',
+    '        for (const k of kids) {',
+    '          if (!visited.has(k)) { visited.add(k); queue.push(k); }',
+    '        }',
+    '      }',
+    '      return null;',
+    '    };',
+    '    const extractStatus = (st) => typeof st === "string" && st.trim().length > 0 ? st.trim().toLowerCase() : (st && typeof st === "object" && typeof st.state === "string" && st.state.trim().length > 0 ? st.state.trim().toLowerCase() : null);',
     '    for (const item of liveItems) {',
     '      const addr = typeof item.address === "string" ? item.address : "";',
     '      const name = String(item.name || addr || "unknown");',
+    '      let detail = null;',
+    '      if (addr && tidRe.test(addr)) {',
+    '        try {',
+    '          const det = cp.spawnSync("hc", ["get", addr, "--json"], { encoding: "utf8", timeout: 1500 });',
+    '          if (det.status === 0 && det.stdout) detail = JSON.parse(det.stdout);',
+    '        } catch {}',
+    '      }',
+    '      const rootPid = detail && typeof detail.pid === "number" ? detail.pid : (typeof item.pid === "number" ? item.pid : 0);',
+    '      const fgPid = detail && detail.foreground && typeof detail.foreground.pid === "number" ? detail.foreground.pid : 0;',
+    '      const liveProcAgent = findAgent(rootPid, fgPid);',
     '      let telState = null;',
     '      let hasTelFile = false;',
+    '      let telCorrupt = false;',
     '      if (addr && tidRe.test(addr)) {',
     '        const telPath = path.join(telDir, addr + ".json");',
-    '        if (fs.existsSync(telPath)) {',
+    '        let telExists = false;',
+    '        try { fs.statSync(telPath); telExists = true; } catch (e) { if (!e || e.code !== "ENOENT") { hasTelFile = true; telCorrupt = true; } }',
+    '        if (telExists) {',
     '          hasTelFile = true;',
     '          try {',
     '            const tel = JSON.parse(fs.readFileSync(telPath, "utf8"));',
-    '            if (tel && typeof tel === "object" && typeof tel.state === "string" && tel.state.trim().length > 0) {',
+    '            if (tel && typeof tel === "object" && !Array.isArray(tel) && typeof tel.state === "string" && tel.state.trim().length > 0) {',
     '              telState = tel.state.trim().toLowerCase();',
+    '            } else {',
+    '              telCorrupt = true;',
     '            }',
     '          } catch {',
-    '            telState = null;',
+    '            telCorrupt = true;',
     '          }',
     '        }',
     '      }',
-    '      const hcStatus = typeof item.status === "string" && item.status.trim().length > 0 ? item.status.trim().toLowerCase() : (item.status && typeof item.status === "object" && typeof item.status.state === "string" && item.status.state.trim().length > 0 ? item.status.state.trim().toLowerCase() : null);',
-    '      const resolvedState = telState || hcStatus;',
+    '      const hcStatus = extractStatus(detail && detail.status) || extractStatus(item.status);',
+    '      const resolvedState = telCorrupt ? null : (telState || hcStatus);',
     '      const hasAgentLabel = Boolean(item.labels && typeof item.labels === "object" && typeof item.labels["pw.role"] === "string");',
-    '      if (resolvedState !== null || hasTelFile || hasAgentLabel) {',
+    '      if (resolvedState !== null || hasTelFile || hasAgentLabel || liveProcAgent !== null) {',
     '        result.agents.push({ name, state: resolvedState });',
     '      }',
     '    }',
@@ -470,8 +544,13 @@ export function buildSafetyProbeScript(config: ResolvedNodeConfig): string {
     '  result.agentsReadable = false;',
     '}',
     'for (const dir of repoDirs) {',
-    '  if (!dir || !fs.existsSync(dir)) continue;',
-    '  if (!fs.existsSync(path.join(dir, ".git"))) continue;',
+    '  if (!dir) continue;',
+    '  let dirExists = false;',
+    '  try { fs.statSync(dir); dirExists = true; } catch (e) { if (!e || e.code !== "ENOENT") { result.reposReadable = false; result.repos.push({ path: dir, dirty: false, ahead: 0, behind: 0, diverged: false, unreadable: true }); continue; } }',
+    '  if (!dirExists) continue;',
+    '  let gitExists = false;',
+    '  try { fs.statSync(path.join(dir, ".git")); gitExists = true; } catch (e) { if (!e || e.code !== "ENOENT") { result.reposReadable = false; result.repos.push({ path: dir, dirty: false, ahead: 0, behind: 0, diverged: false, unreadable: true }); continue; } }',
+    '  if (!gitExists) continue;',
     '  const statusRes = cp.spawnSync("git", ["-C", dir, "status", "--porcelain"], { encoding: "utf8", timeout: 4000 });',
     '  if (statusRes.status !== 0) {',
     '    result.repos.push({ path: dir, dirty: false, ahead: 0, behind: 0, diverged: false, unreadable: true });',
@@ -1031,17 +1110,20 @@ function buildRollbackItems(
     preSyncVersions.parallelWork !== null
       ? `git -C "${config.parallelWorkDir}" checkout ${shellQuote(preSyncVersions.parallelWork)}`
       : `test -f "${backupDir}/parallel-work.ref" && git -C "${config.parallelWorkDir}" checkout "$(cat "${backupDir}/parallel-work.ref")"`;
-  const cookoutRestore =
-    preSyncVersions.cookout !== null
-      ? `${cookoutBin} --version >/dev/null 2>&1 || true; cp -f "${backupDir}/cookout.bin" "$(command -v ${cookoutBin} || echo "$HOME/.local/bin/${config.cookoutBinary}")"`
-      : `cp -f "${backupDir}/cookout.bin" "$(command -v ${cookoutBin} || echo "$HOME/.local/bin/${config.cookoutBinary}")"`;
+  const cookoutRestore = `if [ -f "${backupDir}/cookout.bin" ]; then cp -f "${backupDir}/cookout.bin" "$(command -v ${cookoutBin} || echo "$HOME/.local/bin/${config.cookoutBinary}")" || exit 1; fi`;
 
   return [
     {
       id: 'rollback-configs',
       domain: 'configs',
-      command: `if [ -f "${backupDir}/claude-settings.json" ]; then cp -f "${backupDir}/claude-settings.json" "${config.claudeSettingsPath}" || exit 1; fi; if [ -f "${backupDir}/agy-settings.json" ]; then cp -f "${backupDir}/agy-settings.json" "${config.agySettingsPath}" || exit 1; fi`,
+      command: `if [ -f "${backupDir}/claude-settings.json" ]; then cp -f "${backupDir}/claude-settings.json" "${config.claudeSettingsPath}" || exit 1; elif [ -f "${backupDir}/claude-settings.absent" ]; then rm -f "${config.claudeSettingsPath}" || exit 1; fi; if [ -f "${backupDir}/agy-settings.json" ]; then cp -f "${backupDir}/agy-settings.json" "${config.agySettingsPath}" || exit 1; elif [ -f "${backupDir}/agy-settings.absent" ]; then rm -f "${config.agySettingsPath}" || exit 1; fi`,
       remediationHint: `Manually restore Claude and agy settings.json from ${normalizeHomePath(backupDir)} on the node.`,
+    },
+    {
+      id: 'rollback-cookout',
+      domain: 'cookout',
+      command: cookoutRestore,
+      remediationHint: `Restore the pre-sync ${config.cookoutBinary} CLI binary (${preSyncVersions.cookout ?? 'from backup'}) and verify "${config.cookoutBinary} --version".`,
     },
     {
       id: 'rollback-units',
@@ -1060,12 +1142,6 @@ function buildRollbackItems(
       domain: 'kraalctl',
       command: kraalctlRestore,
       remediationHint: `Reinstall the pre-sync kraalctl version (${preSyncVersions.kraalctl ?? 'from backup'}) on the node.`,
-    },
-    {
-      id: 'rollback-cookout',
-      domain: 'cookout',
-      command: cookoutRestore,
-      remediationHint: `Restore the pre-sync ${config.cookoutBinary} CLI binary (${preSyncVersions.cookout ?? 'from backup'}) and verify "${config.cookoutBinary} --version".`,
     },
   ];
 }
@@ -1204,8 +1280,9 @@ async function applySyncToNode(
   // 3. Snapshot pre-sync state before any mutation.
   const snapshotCmd = [
     `mkdir -p "${backupDir}"`,
-    `test -f "${config.claudeSettingsPath}" && cp -f "${config.claudeSettingsPath}" "${backupDir}/claude-settings.json" || true`,
-    `test -f "${config.agySettingsPath}" && cp -f "${config.agySettingsPath}" "${backupDir}/agy-settings.json" || true`,
+    `rm -f "${backupDir}/claude-settings.json" "${backupDir}/claude-settings.absent" "${backupDir}/agy-settings.json" "${backupDir}/agy-settings.absent"`,
+    `if [ -f "${config.claudeSettingsPath}" ]; then cp -f "${config.claudeSettingsPath}" "${backupDir}/claude-settings.json"; else : > "${backupDir}/claude-settings.absent"; fi`,
+    `if [ -f "${config.agySettingsPath}" ]; then cp -f "${config.agySettingsPath}" "${backupDir}/agy-settings.json"; else : > "${backupDir}/agy-settings.absent"; fi`,
     `test -f "$HOME/.config/systemd/user/${config.cookoutService}" && cp -f "$HOME/.config/systemd/user/${config.cookoutService}" "${backupDir}/${config.cookoutService}" || true`,
     `git -C "${config.parallelWorkDir}" rev-parse HEAD > "${backupDir}/parallel-work.ref" 2>/dev/null || true`,
     `command -v kraalctl >/dev/null 2>&1 && cp -f "$(command -v kraalctl)" "${backupDir}/kraalctl.bin" || true`,
@@ -1250,6 +1327,7 @@ async function applySyncToNode(
   });
 
   const rollbackItems = buildRollbackItems(config, preSyncVersions);
+  const rollbackByDomain = new Map(rollbackItems.map((item) => [item.domain, item]));
 
   // 4. Execute planned mutations.
   const plannedSteps: Array<{
@@ -1258,34 +1336,39 @@ async function applySyncToNode(
     needed: boolean;
     command: string;
     rollbackCommand: string;
+    rollbackDomains: ReadonlyArray<RollbackItem['domain']>;
   }> = [
     {
       id: 'sync-kraalctl',
       description: `Sync kraalctl to pinned version ${targets.kraalctl}`,
       needed: componentByName.get('kraalctl')?.status !== 'upToDate',
       command: `npm install -g ${shellQuote(`kraalctl@${targets.kraalctl}`)}`,
-      rollbackCommand: rollbackItems[3]!.command,
+      rollbackCommand: rollbackByDomain.get('kraalctl')!.command,
+      rollbackDomains: ['kraalctl'],
     },
     {
       id: 'sync-parallel-work',
       description: `Sync parallel-work plugin to pinned ref ${targets.parallelWork}`,
       needed: componentByName.get('parallel-work')?.status !== 'upToDate',
       command: `git -C "${config.parallelWorkDir}" fetch --tags origin && git -C "${config.parallelWorkDir}" checkout ${shellQuote(targets.parallelWork)}`,
-      rollbackCommand: rollbackItems[2]!.command,
+      rollbackCommand: rollbackByDomain.get('plugins')!.command,
+      rollbackDomains: ['plugins'],
     },
     {
       id: 'sync-telemetry-collector',
       description: `Sync telemetry collector to pinned version ${targets.telemetryCollector}`,
       needed: componentByName.get('telemetry-collector')?.status !== 'upToDate',
-      command: `_kbin=$(command -v kraalctl 2>/dev/null) && _kreal=$(readlink -f "$_kbin" 2>/dev/null || printf "%s" "$_kbin") && _pkg_root=$(dirname "$(dirname "$(dirname "$_kreal")")") && _installer="$_pkg_root/scripts/telemetry/install.sh"; if [ ! -f "$_installer" ]; then _npm_root=$(npm root -g 2>/dev/null || true); _installer="$_npm_root/kraalctl/scripts/telemetry/install.sh"; fi; test -f "$_installer" && sh "$_installer"`,
-      rollbackCommand: rollbackItems[0]!.command,
+      command: `_kbin=$(command -v kraalctl 2>/dev/null) && _kreal=$(readlink -f "$_kbin" 2>/dev/null || printf "%s" "$_kbin") && _pkg_root=$(dirname "$(dirname "$(dirname "$_kreal")")") && _installer="$_pkg_root/scripts/telemetry/install.sh"; if [ ! -f "$_installer" ]; then _npm_root=$(npm root -g 2>/dev/null || true); _installer="$_npm_root/kraalctl/scripts/telemetry/install.sh"; fi; test -f "$_installer" && command -v bash >/dev/null 2>&1 && bash "$_installer"`,
+      rollbackCommand: rollbackByDomain.get('configs')!.command,
+      rollbackDomains: ['configs'],
     },
     {
       id: 'sync-cookout',
       description: `Sync ${config.cookoutBinary} CLI & ${config.cookoutService} to pinned version ${targets.cookout}`,
       needed: componentByName.get('cookout')?.status !== 'upToDate',
       command: `${cookoutBin} upgrade --version ${shellQuote(targets.cookout)} && systemctl --user daemon-reload && systemctl --user restart ${cookoutSvc}`,
-      rollbackCommand: rollbackItems[4]!.command,
+      rollbackCommand: rollbackByDomain.get('cookout')!.command,
+      rollbackDomains: ['cookout', 'units'],
     },
     {
       id: 'sync-portable-profile',
@@ -1295,17 +1378,19 @@ async function applySyncToNode(
       command: [
         'node -e',
         shellQuote(
-          'const fs=require("fs");const path=require("path");const isObj=(v)=>typeof v==="object"&&v!==null&&!Array.isArray(v);const payload=JSON.parse(process.argv[1]);const mergeFile=(file,patch)=>{if(!patch)return;let cur={};try{const raw=JSON.parse(fs.readFileSync(file,"utf8"));if(isObj(raw))cur=raw;}catch{}const next={...cur};if(typeof patch.disableClaudeAiConnectors==="boolean")next.disableClaudeAiConnectors=patch.disableClaudeAiConnectors;if(typeof patch.autoMode==="boolean"){next.autoMode=isObj(cur.autoMode)?{...cur.autoMode,enabled:patch.autoMode}:patch.autoMode;}if(isObj(patch.permissions)){next.permissions=isObj(cur.permissions)?{...cur.permissions,...patch.permissions}:{...patch.permissions};}fs.mkdirSync(path.dirname(file),{recursive:true});const tmp=file+".kraal-tmp";fs.writeFileSync(tmp,JSON.stringify(next,null,2)+"\\n","utf8");fs.renameSync(tmp,file);};mergeFile(process.argv[2],payload.claude);mergeFile(process.argv[3],payload.agy);',
+          'const fs=require("fs");const path=require("path");const isObj=(v)=>typeof v==="object"&&v!==null&&!Array.isArray(v);const payload=JSON.parse(process.argv[1]);const mergeFile=(file,patch)=>{if(!patch)return;let cur={};let target=file;let mode=0o600;let exists=false;try{fs.lstatSync(file);exists=true;}catch(e){if(!e||e.code!=="ENOENT"){process.stderr.write("settings stat failed\\n");process.exit(1);}}if(exists){try{target=fs.realpathSync(file);mode=fs.statSync(target).mode&0o777;const raw=JSON.parse(fs.readFileSync(target,"utf8"));if(!isObj(raw)){process.stderr.write("settings root is not a JSON object\\n");process.exit(1);}cur=raw;}catch{process.stderr.write("settings read or parse failed\\n");process.exit(1);}}const next={...cur};if(typeof patch.disableClaudeAiConnectors==="boolean")next.disableClaudeAiConnectors=patch.disableClaudeAiConnectors;if(typeof patch.autoMode==="boolean"){next.autoMode=isObj(cur.autoMode)?{...cur.autoMode,enabled:patch.autoMode}:patch.autoMode;}if(isObj(patch.permissions)){next.permissions=isObj(cur.permissions)?{...cur.permissions,...patch.permissions}:{...patch.permissions};}const dir=path.dirname(target);fs.mkdirSync(dir,{recursive:true});const tmp=path.join(dir,path.basename(target)+".kraal-tmp."+process.pid);try{fs.writeFileSync(tmp,JSON.stringify(next,null,2)+"\\n",{encoding:"utf8",mode});fs.chmodSync(tmp,mode);fs.renameSync(tmp,target);}catch(e){try{fs.unlinkSync(tmp);}catch{}throw e;}};mergeFile(process.argv[2],payload.claude);mergeFile(process.argv[3],payload.agy);',
         ),
         shellQuote(JSON.stringify(sanitizedProfile.profile)),
         `"${config.claudeSettingsPath}"`,
         `"${config.agySettingsPath}"`,
       ].join(' '),
-      rollbackCommand: rollbackItems[0]!.command,
+      rollbackCommand: rollbackByDomain.get('configs')!.command,
+      rollbackDomains: ['configs'],
     },
   ];
 
   let failedStep: { id: string; summary: string; isVerify: boolean } | null = null;
+  const mutatedDomains = new Set<RollbackItem['domain']>();
 
   for (const step of plannedSteps) {
     if (!step.needed) {
@@ -1315,6 +1400,10 @@ async function applySyncToNode(
         status: 'already_satisfied',
       });
       continue;
+    }
+
+    for (const domain of step.rollbackDomains) {
+      mutatedDomains.add(domain);
     }
 
     const res = await hc.execOnNode(node, ['sh', '-c', step.command], {
@@ -1381,9 +1470,16 @@ async function applySyncToNode(
     }
   }
 
-  // 6. Automatic full rollback on apply or post-sync verification failure.
+  // 6. Automatic rollback for mutated domains on apply or post-sync verification failure.
   if (failedStep !== null) {
-    const rollback = await executeFullRollback(node, hc, rollbackItems, perNodeTimeoutMs, signal);
+    const activeRollbackItems = rollbackItems.filter((item) => mutatedDomains.has(item.domain));
+    const rollback = await executeFullRollback(
+      node,
+      hc,
+      activeRollbackItems,
+      perNodeTimeoutMs,
+      signal,
+    );
     const errorCode = !rollback.succeeded
       ? NODE_SYNC_ERROR_CODES.SYNC_ROLLBACK_FAILED
       : failedStep.isVerify

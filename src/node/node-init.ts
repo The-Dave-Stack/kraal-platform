@@ -4,6 +4,7 @@ import { dirname, join } from 'node:path';
 
 import { assertValidNodeName } from '../hc/runner.js';
 import type { HcRunner } from '../hc/runner.js';
+import { redactSecrets } from './checks/utils.js';
 import { defaultLocalCommandRunner } from './host-prepare.js';
 import type { LocalCommandRunner } from './host-prepare.js';
 import { LIFECYCLE_SCHEMA_VERSION } from './lifecycle-types.js';
@@ -46,20 +47,6 @@ interface ExecutableNodeInitStep {
   step: PlanStep;
   execute?: () => Promise<{ ok: boolean; error?: string; needsRollback?: boolean }>;
   rollback?: () => Promise<{ ok: boolean; command: string; error?: string }>;
-}
-
-const HOME_PATH_RE = /\/(?:home|Users)\/[A-Za-z0-9._-]+/g;
-const SECRET_TOKEN_RE =
-  /\b(?:ghp_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|sk-[A-Za-z0-9_-]{16,})\b/g;
-const BEARER_TOKEN_RE = /\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi;
-const IPV4_RE = /\b(?:\d{1,3}\.){3}\d{1,3}(?:\/\d{1,2})?\b/g;
-
-export function sanitizeNodeInitText(text: string): string {
-  return text
-    .replace(HOME_PATH_RE, '~')
-    .replace(SECRET_TOKEN_RE, '<redacted>')
-    .replace(BEARER_TOKEN_RE, 'Bearer <redacted>')
-    .replace(IPV4_RE, '<redacted-ip>');
 }
 
 function buildOperatorInstructions(node: string): string[] {
@@ -159,22 +146,23 @@ function buildErrorResult(
     .map((s) => s.rollbackCommand!)
     .reverse();
 
-  const isInvalidName = error.code === 'INVALID_NODE_NAME';
+  const suppressInstructions =
+    error.code === 'INVALID_NODE_NAME' || error.code === 'INVALID_NODE_TYPE';
   return {
     ok: false,
     schemaVersion: LIFECYCLE_SCHEMA_VERSION,
     command: 'node init',
     mode,
-    target: sanitizeNodeInitText(node),
+    target: redactSecrets(node),
     nodeType,
     steps,
     rollbackCommands,
-    operatorInstructions: isInvalidName ? [] : buildOperatorInstructions(node),
+    operatorInstructions: suppressInstructions ? [] : buildOperatorInstructions(node),
     ...(rollback !== undefined ? { rollback } : {}),
     ...(warnings.length > 0 ? { warnings } : {}),
     error: {
       code: error.code,
-      message: sanitizeNodeInitText(error.message),
+      message: redactSecrets(error.message),
     },
   };
 }
@@ -275,7 +263,7 @@ export async function runNodeInit(options: NodeInitRunOptions): Promise<NodeInit
     }
     return {
       ok: false,
-      error: sanitizeNodeInitText(res.stderr.trim() || res.stdout.trim() || `exit ${res.exitCode}`),
+      error: redactSecrets(res.stderr.trim() || res.stdout.trim() || `exit ${res.exitCode}`),
     };
   };
 
@@ -655,7 +643,7 @@ export async function runNodeInit(options: NodeInitRunOptions): Promise<NodeInit
             } catch (err) {
               return {
                 ok: false,
-                error: sanitizeNodeInitText(
+                error: redactSecrets(
                   err instanceof Error ? err.message : 'Failed to write node registry',
                 ),
               };
@@ -669,7 +657,7 @@ export async function runNodeInit(options: NodeInitRunOptions): Promise<NodeInit
               return {
                 ok: false,
                 command: `restore ~/.config/kraal/nodes.json`,
-                error: sanitizeNodeInitText(
+                error: redactSecrets(
                   err instanceof Error ? err.message : 'Failed to restore node registry',
                 ),
               };
@@ -711,7 +699,7 @@ export async function runNodeInit(options: NodeInitRunOptions): Promise<NodeInit
     const res = await entry.execute();
     if (!res.ok) {
       entry.step.status = 'failed';
-      const detail = sanitizeNodeInitText(res.error ?? 'step failed');
+      const detail = redactSecrets(res.error ?? 'step failed');
       entry.step.details = [...(entry.step.details ?? []), `Failed: ${detail}`];
 
       if (res.needsRollback && entry.rollback) {
