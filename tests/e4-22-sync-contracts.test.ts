@@ -150,8 +150,8 @@ describe('E4-22 remediation contracts (node sync, profile, registry, rollback)',
       expect(report.ok).toBe(true);
       expect(capturedScripts[0]).toContain("'custom-cookout' --version");
       expect(capturedScripts[0]).toContain("is-active 'custom-cookout-runner.service'");
-      expect(capturedScripts[0]).toContain('$HOME/plugins/parallel-work');
-      expect(capturedScripts[1]).toContain('$HOME/Development/parallel-work-store');
+      expect(capturedScripts[0]).toContain('"$HOME/"\'plugins/parallel-work\'');
+      expect(capturedScripts[1]).toContain('"$HOME/"\'Development/parallel-work-store\'');
 
       const cookoutStep = report.applyResults?.[0]?.steps.find((s) => s.id === 'sync-cookout');
       expect(cookoutStep?.status).toBe('applied');
@@ -288,11 +288,77 @@ describe('E4-22 remediation contracts (node sync, profile, registry, rollback)',
         { name: 'vm-1', cookoutService: 'bad service name' },
         { name: 'vm-1', cookoutPackage: '@ai-hero/cookout;id' },
         { name: 'vm-1', epicStore: '   ' },
+        { name: 'vm-1', epicStore: '$HOME/store"; id; #' },
+        { name: 'vm-1', epicStore: '~/store$(id)' },
+        { name: 'vm-1', epicStore: '~/store`id`' },
+        { name: 'vm-1', epicStore: '${KRAAL_STORE_DIR:-$(id)}' },
         { name: 'vm-1', pluginDir: 'bad\npath' },
+        { name: 'vm-1', pluginDir: '$HOME/pw"; touch /tmp/pwned; #' },
+        { name: 'vm-1', pluginDir: '/opt/pw | cat /etc/passwd' },
       ]) {
         const res = parseNodeRegistry(JSON.stringify({ schemaVersion: '1', nodes: [badEntry] }));
         expect(res.ok).toBe(false);
       }
+    });
+
+    it('rejects shell-injection payloads in epicStore/pluginDir via nodeConfigs and safely quotes even if buildSafetyProbeScript is called directly', async () => {
+      const hc: HcRunner = {
+        machineLs: vi.fn(async () =>
+          okExec(machinesJson([{ name: 'node-1', state: 'connected' }])),
+        ),
+        execOnNode: vi.fn(async () => okExec('')),
+      };
+
+      const report = await runNodeSync(hc, {
+        node: 'node-1',
+        all: false,
+        apply: false,
+        allowIdleAgents: false,
+        json: true,
+        nodeConfigs: {
+          'node-1': {
+            epicStore: '$HOME/store"; id; #',
+          },
+        },
+      });
+      expect(report.ok).toBe(false);
+      expect(report.error?.code).toBe(NODE_SYNC_ERROR_CODES.INVALID_NODE_CONFIG);
+      expect(hc.execOnNode).not.toHaveBeenCalled();
+
+      // Defense-in-depth: even if a hostile path reaches buildSafetyProbeScript directly,
+      // shellPathExpr single-quotes the remainder so zero injected commands execute.
+      const root = makeTempDir();
+      const binDir = join(root, 'bin');
+      const emptyProc = join(root, 'empty-proc');
+      const markerFile = join(root, 'pwned-marker');
+      mkdirSync(binDir, { recursive: true });
+      mkdirSync(emptyProc, { recursive: true });
+      const fakeHc = join(binDir, 'hc');
+      writeFileSync(fakeHc, '#!/bin/sh\nprintf "[]\\n"\n', 'utf8');
+      chmodSync(fakeHc, 0o755);
+
+      const hostileStore = `$HOME/store"; touch ${markerFile}; #`;
+      const script = buildSafetyProbeScript({
+        cookoutBinary: 'cookout',
+        cookoutService: 'cookout-runner.service',
+        parallelWorkDir: `$HOME/pw"; touch ${markerFile}; #`,
+        storeDir: hostileStore,
+        syncedRepoDirs: [],
+        claudeSettingsPath: join(root, 'claude.json'),
+        agySettingsPath: join(root, 'agy.json'),
+      });
+
+      execFileSync('sh', ['-c', script], {
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          HOME: root,
+          PATH: `${binDir}:${process.env['PATH'] ?? ''}`,
+          KRAAL_PROC_ROOT: emptyProc,
+        },
+      });
+
+      expect(() => readFileSync(markerFile, 'utf8')).toThrow();
     });
 
     it('preserves existing node cookoutMode, epicStore, and other optional fields when adding a second node via writeNodeRegistryAtomic()', async () => {

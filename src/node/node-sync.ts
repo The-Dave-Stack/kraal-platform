@@ -226,6 +226,7 @@ const KNOWN_AGENT_STATES = new Set(['working', 'idle', 'done', 'blocked']);
 const SAFE_CLOSED_EPIC_STATUSES = new Set(['CLOSED', 'ABANDONED', 'DONE', 'ARCHIVED', 'MERGED']);
 const SEMVER_PARTS_RE = /^v?(\d+)\.(\d+)\.(\d+)(?:-([A-Za-z0-9.-]+))?(?:\+[A-Za-z0-9.-]+)?$/;
 const EPIC_STORE_NONE_SENTINEL = '__KRAAL_EPIC_STORE_NONE__';
+const DEFAULT_STORE_DIR_EXPR = '${KRAAL_STORE_DIR:-$HOME/.local/share/parallel-work-store}';
 
 function shellQuote(value: string): string {
   return `'${value.replace(/'/g, "'\\''")}'`;
@@ -233,18 +234,23 @@ function shellQuote(value: string): string {
 
 function shellBinExpr(value: string): string {
   if (value.startsWith('~/')) {
-    return `"$HOME/${value.slice(2)}"`;
+    return `"$HOME/"${shellQuote(value.slice(2))}`;
   }
   return shellQuote(value);
 }
 
 function shellPathExpr(value: string): string {
-  if (value.startsWith('~/')) {
-    const rest = value.slice(2).replace(/(["\\$`])/g, '\\$1');
-    return `"$HOME/${rest}"`;
+  if (value === DEFAULT_STORE_DIR_EXPR) {
+    return `"${DEFAULT_STORE_DIR_EXPR}"`;
   }
-  if (value.includes('$HOME') || value.includes('${')) {
-    return `"${value}"`;
+  if (value === '~' || value === '$HOME') {
+    return '"$HOME"';
+  }
+  if (value.startsWith('~/')) {
+    return `"$HOME/"${shellQuote(value.slice(2))}`;
+  }
+  if (value.startsWith('$HOME/')) {
+    return `"$HOME/"${shellQuote(value.slice('$HOME/'.length))}`;
   }
   return shellQuote(value);
 }
@@ -554,9 +560,7 @@ function resolveNodeConfig(
       cookoutPackage,
       epicStoreNone,
       parallelWorkDir: rawPluginDir ?? '$HOME/.gemini/config/plugins/parallel-work',
-      storeDir: epicStoreNone
-        ? EPIC_STORE_NONE_SENTINEL
-        : (rawEpicStore ?? '${KRAAL_STORE_DIR:-$HOME/.local/share/parallel-work-store}'),
+      storeDir: epicStoreNone ? EPIC_STORE_NONE_SENTINEL : (rawEpicStore ?? DEFAULT_STORE_DIR_EXPR),
       syncedRepoDirs: override?.syncedRepoDirs ?? [],
       claudeSettingsPath: override?.claudeSettingsPath ?? '$HOME/.claude/settings.json',
       agySettingsPath: override?.agySettingsPath ?? '$HOME/.gemini/antigravity-cli/settings.json',

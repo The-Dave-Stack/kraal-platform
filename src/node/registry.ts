@@ -34,7 +34,7 @@ const SAFE_COOKOUT_BIN_RE = /^(?:~\/|\/)?[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*$/
 const SAFE_SYSTEMD_UNIT_RE = /^[A-Za-z0-9][A-Za-z0-9._@-]{0,127}$/;
 const SAFE_NPM_PACKAGE_RE = /^(?:@[a-z0-9][a-z0-9._-]{0,63}\/)?[a-z0-9][a-z0-9._-]{0,127}$/;
 // eslint-disable-next-line no-control-regex
-const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
+const UNSAFE_REMOTE_PATH_RE = /["'`;$|&<>\\(){}*?[\]!#\u0000-\u001f\u007f]/;
 
 export function isSafeCookoutBinary(value: string): boolean {
   if (value.length === 0 || value.length > 256) {
@@ -61,10 +61,21 @@ export function isSafeRemotePath(value: string): boolean {
   if (value.length === 0 || value.length > 512) {
     return false;
   }
-  if (value !== value.trim() || CONTROL_CHAR_RE.test(value)) {
+  if (value !== value.trim()) {
     return false;
   }
-  return true;
+  if (value === '~' || value === '$HOME') {
+    return true;
+  }
+  const remainder = value.startsWith('~/')
+    ? value.slice(2)
+    : value.startsWith('$HOME/')
+      ? value.slice('$HOME/'.length)
+      : value;
+  if (remainder.length === 0) {
+    return false;
+  }
+  return !UNSAFE_REMOTE_PATH_RE.test(remainder);
 }
 
 export interface NodeRegistry {
