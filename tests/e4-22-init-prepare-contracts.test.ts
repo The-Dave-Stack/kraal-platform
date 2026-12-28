@@ -1,6 +1,6 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, statSync } from 'node:fs';
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { existsSync, realpathSync, statSync } from 'node:fs';
+import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -1381,5 +1381,269 @@ exit 0
       expect(parsed.target).toBe('vm-cli-retry');
       expect(parsed.mode).toBe('apply');
     }, 25_000);
+  });
+
+  describe('8. node init npm global prefix (~/.local) & hc exec PATH contract', () => {
+    it('configures npm global prefix "$HOME/.local" in both Incus and native toolchain-node26 commands', async () => {
+      const incusCalls: RecordedCall[] = [];
+      const incusRunner: LocalCommandRunner = async (command, args) => {
+        incusCalls.push({ command, args });
+        if (command === 'incus' && args[0] === 'info') {
+          return { stdout: '', stderr: 'not found', exitCode: 1 };
+        }
+        if (command === 'incus' && args[0] === 'list') {
+          return {
+            stdout: JSON.stringify([
+              {
+                name: 'vm-npm-prefix',
+                state: {
+                  network: {
+                    eth0: {
+                      addresses: [{ family: 'inet', address: '192.0.2.91', scope: 'global' }],
+                    },
+                  },
+                },
+              },
+            ]),
+            stderr: '',
+            exitCode: 0,
+          };
+        }
+        return { stdout: '[]\n', stderr: '', exitCode: 0 };
+      };
+
+      const incusRes = await runNodeInit({
+        node: 'vm-npm-prefix',
+        type: 'incus',
+        apply: true,
+        nodesFile,
+        sshPubkey: pubkeyFile,
+        runner: incusRunner,
+      });
+      expect(incusRes.ok).toBe(true);
+
+      const expectedPrefixSuffix = '&& ~/.local/bin/npm config set prefix "$HOME/.local"';
+      const incusStep = incusRes.steps.find((s) => s.id === 'toolchain-node26');
+      expect(incusStep?.command).toContain('mkdir -p ~/.local/bin');
+      expect(incusStep?.command).toContain(expectedPrefixSuffix);
+      expect(incusStep!.command!.indexOf('mkdir -p ~/.local/bin')).toBeLessThan(
+        incusStep!.command!.indexOf(expectedPrefixSuffix),
+      );
+
+      const incusExecCall = incusCalls.find(
+        (c) =>
+          c.command === 'incus' &&
+          c.args[0] === 'exec' &&
+          c.args[3] === 'su' &&
+          c.args[5] === 'kraal',
+      );
+      expect(incusExecCall?.args[7]).toContain(expectedPrefixSuffix);
+
+      const nativeCalls: RecordedCall[] = [];
+      const nativeRunner: LocalCommandRunner = async (command, args) => {
+        nativeCalls.push({ command, args });
+        if (command === 'hc' && args[0] === 'machine' && args[1] === 'ls') {
+          return { stdout: '[]\n', stderr: '', exitCode: 0 };
+        }
+        return { stdout: '', stderr: '', exitCode: 0 };
+      };
+
+      const nativeRes = await runNodeInit({
+        node: 'native-npm-prefix',
+        type: 'native',
+        apply: true,
+        nodesFile,
+        runner: nativeRunner,
+      });
+      expect(nativeRes.ok).toBe(true);
+
+      const nativeStep = nativeRes.steps.find((s) => s.id === 'toolchain-node26');
+      expect(nativeStep?.command).toContain('mkdir -p ~/.local/bin');
+      expect(nativeStep?.command).toContain(expectedPrefixSuffix);
+      expect(nativeStep!.command!.indexOf('mkdir -p ~/.local/bin')).toBeLessThan(
+        nativeStep!.command!.indexOf(expectedPrefixSuffix),
+      );
+
+      const nativeExecCall = nativeCalls.find(
+        (c) => c.command === 'ssh' && c.args[1]?.includes('mise.run'),
+      );
+      expect(nativeExecCall?.args[1]).toContain(expectedPrefixSuffix);
+    });
+
+    it('requires both Node >= 26 and npm prefix $HOME/.local in probe script for idempotent re-runs', async () => {
+      const npmBin = realpathSync(join(dirname(process.execPath), 'npm'));
+      const nodeBin = realpathSync(process.execPath);
+
+      const fakeHome = join(tempDir, 'probe-home');
+      const localBin = join(fakeHome, '.local', 'bin');
+      await mkdir(localBin, { recursive: true });
+      await symlink(nodeBin, join(localBin, 'node'));
+      await symlink(npmBin, join(localBin, 'npm'));
+
+      const cleanEnv: NodeJS.ProcessEnv = {
+        HOME: fakeHome,
+        PATH: `${localBin}:/usr/bin:/bin`,
+      };
+
+      const runProbeAndBaseFlags = (probeScript: string): string => {
+        const probeRes = spawnSync('sh', ['-c', probeScript], {
+          encoding: 'utf8',
+          env: cleanEnv,
+          timeout: 15_000,
+        });
+        expect(probeRes.error).toBeUndefined();
+        expect(probeRes.status).toBe(0);
+        // Combine real toolchain probe output with pre-satisfied OS flags
+        return [
+          'SSH_CONF_EXISTS=1',
+          'SSH_HARDENED=1',
+          'KRAAL_SHADOW_UNLOCKED=1',
+          'ADMIN_SHADOW_UNLOCKED=1',
+          'SYSCTL_OK=1',
+          'LINGER=yes',
+          probeRes.stdout,
+        ].join('\n');
+      };
+
+      const makeRunner = (): LocalCommandRunner => async (command, args) => {
+        if (command === 'incus' && args[0] === 'info') {
+          return { stdout: 'Name: vm-idempotent\nStatus: RUNNING\n', stderr: '', exitCode: 0 };
+        }
+        if (command === 'incus' && args[0] === 'exec' && args[5]?.includes('SSH_HARDENED=1')) {
+          return { stdout: runProbeAndBaseFlags(args[5]), stderr: '', exitCode: 0 };
+        }
+        if (command === 'incus' && args[0] === 'exec' && args[3] === 'su' && args[5] === 'kraal') {
+          // Simulate applying only the prefix configuration inside the fake HOME
+          const setPrefixRes = spawnSync(
+            'sh',
+            ['-c', '~/.local/bin/npm config set prefix "$HOME/.local"'],
+            { encoding: 'utf8', env: cleanEnv, timeout: 15_000 },
+          );
+          return {
+            stdout: setPrefixRes.stdout,
+            stderr: setPrefixRes.stderr,
+            exitCode: setPrefixRes.status ?? 1,
+          };
+        }
+        if (command === 'hc' && args[0] === 'machine' && args[1] === 'ls') {
+          return {
+            stdout: JSON.stringify([{ name: 'vm-idempotent' }]),
+            stderr: '',
+            exitCode: 0,
+          };
+        }
+        return { stdout: '', stderr: '', exitCode: 0 };
+      };
+
+      // Pre-seed nodes.json so only toolchain-node26 is pending on first re-run
+      await writeFile(
+        nodesFile,
+        JSON.stringify({ schemaVersion: '1', nodes: [{ name: 'vm-idempotent' }] }, null, 2),
+        'utf8',
+      );
+
+      // First re-run: Node >= 26 exists, but npm prefix is NOT $HOME/.local -> must apply toolchain-node26
+      const firstRun = await runNodeInit({
+        node: 'vm-idempotent',
+        type: 'incus',
+        apply: true,
+        nodesFile,
+        runner: makeRunner(),
+      });
+      expect(firstRun.ok).toBe(true);
+      expect(firstRun.steps.find((s) => s.id === 'toolchain-node26')?.status).toBe('applied');
+      expect(firstRun.steps.filter((s) => s.status === 'applied').map((s) => s.id)).toEqual([
+        'toolchain-node26',
+      ]);
+
+      // Second re-run: Node >= 26 AND npm prefix === $HOME/.local -> 0 applied steps (idempotent)
+      const secondRun = await runNodeInit({
+        node: 'vm-idempotent',
+        type: 'incus',
+        apply: true,
+        nodesFile,
+        runner: makeRunner(),
+      });
+      expect(secondRun.ok).toBe(true);
+      expect(secondRun.steps.find((s) => s.id === 'toolchain-node26')?.status).toBe(
+        'already_satisfied',
+      );
+      expect(secondRun.steps.filter((s) => s.status === 'applied')).toEqual([]);
+    }, 30_000);
+
+    it('real npm install -g installs bin into $HOME/.local/bin and executes directly under hc exec PATH', async () => {
+      const npmBin = realpathSync(join(dirname(process.execPath), 'npm'));
+      const nodeBin = realpathSync(process.execPath);
+
+      const fakeHome = join(tempDir, 'npm-install-home');
+      const localBin = join(fakeHome, '.local', 'bin');
+      await mkdir(localBin, { recursive: true });
+      await symlink(nodeBin, join(localBin, 'node'));
+      await symlink(npmBin, join(localBin, 'npm'));
+
+      const pkgDir = join(tempDir, 'tiny-cli-pkg');
+      await mkdir(pkgDir, { recursive: true });
+      await writeFile(
+        join(pkgDir, 'package.json'),
+        JSON.stringify(
+          {
+            name: 'kraal-prefix-smoke-pkg',
+            version: '1.0.0',
+            bin: {
+              'kraal-prefix-smoke': './bin.js',
+            },
+          },
+          null,
+          2,
+        ),
+        'utf8',
+      );
+      const binScript = join(pkgDir, 'bin.js');
+      await writeFile(binScript, '#!/usr/bin/env node\nconsole.log("kraal-prefix-ok");\n', 'utf8');
+      await chmod(binScript, 0o755);
+
+      // Minimal non-interactive PATH matching hc exec
+      const hcExecEnv: NodeJS.ProcessEnv = {
+        HOME: fakeHome,
+        PATH: `${localBin}:/usr/bin:/bin`,
+      };
+
+      const setPrefix = spawnSync(
+        'sh',
+        ['-c', '~/.local/bin/npm config set prefix "$HOME/.local"'],
+        { encoding: 'utf8', env: hcExecEnv, timeout: 15_000 },
+      );
+      expect(setPrefix.error).toBeUndefined();
+      expect(setPrefix.status).toBe(0);
+
+      const getPrefix = spawnSync('sh', ['-c', '~/.local/bin/npm config get prefix'], {
+        encoding: 'utf8',
+        env: hcExecEnv,
+        timeout: 15_000,
+      });
+      expect(getPrefix.error).toBeUndefined();
+      expect(getPrefix.status).toBe(0);
+      expect(getPrefix.stdout.trim()).toBe(join(fakeHome, '.local'));
+
+      const installRes = spawnSync(
+        join(localBin, 'npm'),
+        ['install', '-g', pkgDir, '--no-audit', '--no-fund'],
+        { encoding: 'utf8', env: hcExecEnv, timeout: 30_000 },
+      );
+      expect(installRes.error).toBeUndefined();
+      expect(installRes.status).toBe(0);
+
+      const installedBin = join(localBin, 'kraal-prefix-smoke');
+      expect(existsSync(installedBin)).toBe(true);
+
+      const execRes = spawnSync('sh', ['-c', 'kraal-prefix-smoke'], {
+        encoding: 'utf8',
+        env: hcExecEnv,
+        timeout: 15_000,
+      });
+      expect(execRes.error).toBeUndefined();
+      expect(execRes.status).toBe(0);
+      expect(execRes.stdout.trim()).toBe('kraal-prefix-ok');
+    }, 45_000);
   });
 });

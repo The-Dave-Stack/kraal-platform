@@ -136,7 +136,8 @@ const NODE_STATE_PROBE_SCRIPT = [
   'fi',
   "NODE_VER=$(su - kraal -c '~/.local/bin/node -v' 2>/dev/null || ~/.local/bin/node -v 2>/dev/null || true)",
   "NODE_MAJOR=$(printf '%s' \"$NODE_VER\" | sed -n 's/^v\\([0-9][0-9]*\\).*/\\1/p')",
-  'if [ -n "$NODE_MAJOR" ] && [ "$NODE_MAJOR" -ge 26 ] 2>/dev/null; then',
+  'NPM_PREFIX_OK=$(su - kraal -c \'p=$(~/.local/bin/npm config get prefix 2>/dev/null || true); [ "${p%/}" = "${HOME%/}/.local" ] && echo 1 || true\' 2>/dev/null || { p=$(~/.local/bin/npm config get prefix 2>/dev/null || true); [ "${p%/}" = "${HOME%/}/.local" ] && echo 1 || true; })',
+  'if [ -n "$NODE_MAJOR" ] && [ "$NODE_MAJOR" -ge 26 ] 2>/dev/null && [ "$NPM_PREFIX_OK" = "1" ]; then',
   '  echo "TOOLCHAIN_OK=1"',
   'fi',
 ].join('\n');
@@ -1057,18 +1058,18 @@ export async function runNodeInit(options: NodeInitRunOptions): Promise<NodeInit
     });
 
     const toolchainCmd =
-      'curl -fsSL https://mise.run | sh && ~/.local/bin/mise use -g node@26 pnpm@latest && mkdir -p ~/.local/bin && for b in node npm npx pnpm pnpx corepack; do ln -sf ~/.local/share/mise/shims/"$b" ~/.local/bin/"$b"; done';
+      'curl -fsSL https://mise.run | sh && ~/.local/bin/mise use -g node@26 pnpm@latest && mkdir -p ~/.local/bin && for b in node npm npx pnpm pnpx corepack; do ln -sf ~/.local/share/mise/shims/"$b" ~/.local/bin/"$b"; done && ~/.local/bin/npm config set prefix "$HOME/.local"';
     executableSteps.push({
       step: {
         id: 'toolchain-node26',
         description:
-          'Install mise, Node 26 LTS, and pnpm as kraal and symlink shims into ~/.local/bin/',
+          'Install mise, Node 26 LTS, and pnpm as kraal, symlink shims into ~/.local/bin/, and configure npm global prefix ~/.local',
         status: existingState.toolchainInstalled ? 'already_satisfied' : 'planned',
         command: `incus exec ${node} -- su - kraal -c '${toolchainCmd}'`,
         details: existingState.toolchainInstalled
-          ? ['Node >= 26 is already installed in ~/.local/bin for kraal.']
+          ? ['Node >= 26 is already installed in ~/.local/bin with npm prefix ~/.local for kraal.']
           : [
-              'Symlinks node, npm, npx, pnpm, pnpx, and corepack into ~/.local/bin/ for non-interactive hc exec PATH.',
+              'Symlinks node, npm, npx, pnpm, pnpx, and corepack into ~/.local/bin/ and sets npm global prefix to ~/.local for non-interactive hc exec PATH.',
             ],
       },
       ...(existingState.toolchainInstalled
@@ -1209,17 +1210,18 @@ export async function runNodeInit(options: NodeInitRunOptions): Promise<NodeInit
     });
 
     const nativeToolchainCmd =
-      'curl -fsSL https://mise.run | sh && ~/.local/bin/mise use -g node@26 pnpm@latest && mkdir -p ~/.local/bin && for b in node npm npx pnpm pnpx corepack; do ln -sf ~/.local/share/mise/shims/"$b" ~/.local/bin/"$b"; done';
+      'curl -fsSL https://mise.run | sh && ~/.local/bin/mise use -g node@26 pnpm@latest && mkdir -p ~/.local/bin && for b in node npm npx pnpm pnpx corepack; do ln -sf ~/.local/share/mise/shims/"$b" ~/.local/bin/"$b"; done && ~/.local/bin/npm config set prefix "$HOME/.local"';
     executableSteps.push({
       step: {
         id: 'toolchain-node26',
-        description: 'Install mise, Node 26 LTS, and pnpm and symlink shims into ~/.local/bin/',
+        description:
+          'Install mise, Node 26 LTS, and pnpm, symlink shims into ~/.local/bin/, and configure npm global prefix ~/.local',
         status: existingState.toolchainInstalled ? 'already_satisfied' : 'planned',
         command: `ssh ${nativeSshTarget} '${nativeToolchainCmd}'`,
         details: existingState.toolchainInstalled
-          ? ['Node >= 26 is already installed in ~/.local/bin.']
+          ? ['Node >= 26 is already installed in ~/.local/bin with npm prefix ~/.local.']
           : [
-              'Symlinks node, npm, npx, pnpm, pnpx, and corepack into ~/.local/bin/ for non-interactive hc exec PATH.',
+              'Symlinks node, npm, npx, pnpm, pnpx, and corepack into ~/.local/bin/ and sets npm global prefix to ~/.local for non-interactive hc exec PATH.',
             ],
       },
       ...(existingState.toolchainInstalled
