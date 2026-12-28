@@ -112,6 +112,8 @@ Follow [Cookout Fork Strategy](cookout-fork-strategy.md) §3 to sync the sibling
 ### 4.2 Upgrade CLI, Runners & Skills Across Kraal Nodes
 
 > **Upgrade order:** Upgrade `kraalctl` on the operator workstation **first** before adding `cookoutMode`, `cookoutBin`, `cookoutService`, `cookoutPackage`, `epicStore`, or `pluginDir` fields to `~/.config/kraal/nodes.json`. Older `kraalctl` builds validate `nodes.json` with a strict schema and will reject those new keys with `NODE_REGISTRY_INVALID`.
+>
+> **Pre-`node sync --apply` note for earlier `0.1.0` builds:** If an existing node already has an earlier pre-npm `0.1.0` build of `kraalctl` whose bundled `kraal-telemetry-statusline` predates `--version`, reinstall or update `kraalctl` on that node (or publish a bumped version) before running the first `kraalctl node sync --apply`. Otherwise `node sync` treats `0.1.0` as `upToDate` and re-runs the older collector installer.
 
 Use `kraalctl node sync` to inspect drift and roll out pinned versions across declared Kraal VM nodes (`~/.config/kraal/nodes.json`). Per-node Cookout management is configured explicitly in `~/.config/kraal/nodes.json`:
 

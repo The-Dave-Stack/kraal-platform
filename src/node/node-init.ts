@@ -266,8 +266,7 @@ export function buildSshViaCommand(privateKeyPath: string, target: string): stri
 
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => {
-    const timer = setTimeout(resolve, ms);
-    timer.unref();
+    setTimeout(resolve, ms);
   });
 }
 
