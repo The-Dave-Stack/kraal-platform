@@ -503,13 +503,14 @@ describe('runCli', () => {
       { hc, io: syncCapture.io },
     );
 
-    // Default node sync stub still returns exit 1 with NOT_IMPLEMENTED
-    const stubJsonCapture = createCapturedIo();
-    expect(await runCli(['node', 'sync', '--json'], { io: stubJsonCapture.io, hc })).toBe(1);
-    expect(JSON.parse(stubJsonCapture.stdout())).toMatchObject({
+    const syncMissingTargetCapture = createCapturedIo();
+    expect(await runCli(['node', 'sync', '--json'], { io: syncMissingTargetCapture.io, hc })).toBe(
+      2,
+    );
+    expect(JSON.parse(syncMissingTargetCapture.stdout())).toMatchObject({
       ok: false,
       command: 'node sync',
-      error: { code: 'NOT_IMPLEMENTED' },
+      error: { code: 'INVALID_ARGUMENTS' },
     });
   });
 
