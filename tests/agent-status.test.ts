@@ -17,22 +17,28 @@ import { createHcRunner } from '../src/hc/runner.js';
 import type { HcExecResult, HcRunner } from '../src/hc/runner.js';
 import type { NodeRegistry } from '../src/node/registry.js';
 import {
-  AGENTS_TELEMETRY_SOURCE_ID,
-  AGENT_TELEMETRY_STATUSES,
-  REMOTE_AGENTS_PROBE_SCRIPT,
-  TELEMETRY_ERROR_CODES,
-  TELEMETRY_REASON_CODES,
-  TELEMETRY_SCHEMA_VERSION,
   exitCodeForAgentsStatus,
-  findLiveAgentInProcTable,
   formatAgentsStatusJson,
   formatAgentsStatusTable,
+} from '../src/telemetry/agents-format.js';
+import {
+  AGENTS_TELEMETRY_SOURCE_ID,
+  AGENT_TELEMETRY_STATUSES,
+} from '../src/telemetry/agents-types.js';
+import type { LocalProcInfo, RawNodeAgentsProbePayload } from '../src/telemetry/agents-types.js';
+import {
+  REMOTE_AGENTS_PROBE_SCRIPT,
+  findLiveAgentInProcTable,
   getAgentsStatus,
   normalizeAgentTelemetryEntries,
   parseProcStat,
   stripSensitiveAgentFieldsForMcp,
-} from '../src/telemetry/index.js';
-import type { LocalProcInfo, RawNodeAgentsProbePayload } from '../src/telemetry/index.js';
+} from '../src/telemetry/sources/agents.js';
+import {
+  TELEMETRY_ERROR_CODES,
+  TELEMETRY_REASON_CODES,
+  TELEMETRY_SCHEMA_VERSION,
+} from '../src/telemetry/types.js';
 
 function okExec(stdout: string, durationMs = 15): HcExecResult {
   return { stdout, stderr: '', exitCode: 0, durationMs };
@@ -683,11 +689,13 @@ describe('agents telemetry source and getAgentsStatus', () => {
     );
 
     const runnerScript = join(dir, 'run-cancel.mjs');
-    const distIndex = join(process.cwd(), 'dist', 'index.js');
+    const distHcRunner = join(process.cwd(), 'dist', 'hc', 'runner.js');
+    const distAgents = join(process.cwd(), 'dist', 'telemetry', 'sources', 'agents.js');
     writeFileSync(
       runnerScript,
       [
-        `import { createHcRunner, getAgentsStatus } from ${JSON.stringify(distIndex)};`,
+        `import { createHcRunner } from ${JSON.stringify(distHcRunner)};`,
+        `import { getAgentsStatus } from ${JSON.stringify(distAgents)};`,
         `const hc = createHcRunner({ binary: ${JSON.stringify(fakeHc)} });`,
         `await getAgentsStatus(hc, { nodesFile: ${JSON.stringify(nodesFile)}, perNodeTimeoutMs: 5000, totalTimeoutMs: 10000 });`,
       ].join('\n'),
@@ -730,8 +738,8 @@ describe('agents telemetry source and getAgentsStatus', () => {
     }
 
     // Real SIGTERM sent to a child node process running createHcRunner + getAgentsStatus
-    // (runs whenever dist/index.js is built, including during pnpm check).
-    if (existsSync(distIndex)) {
+    // (runs whenever dist/ is built, including during pnpm check).
+    if (existsSync(distHcRunner) && existsSync(distAgents)) {
       const child = spawn(process.execPath, [runnerScript], { stdio: 'ignore' });
       const childHcPids = await waitForFileLines(pidFile, 2, 3_000);
       expect(childHcPids).toHaveLength(2);

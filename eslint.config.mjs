@@ -3,6 +3,45 @@ import boundaries from 'eslint-plugin-boundaries';
 import prettier from 'eslint-config-prettier';
 import tseslint from 'typescript-eslint';
 
+const SELF_PACKAGE_IMPORT_PATHS = [
+  {
+    name: 'kraalctl',
+    message:
+      'Bare package self-references ("kraalctl") are forbidden in src/. Import directly from relative defining modules.',
+  },
+  {
+    name: 'kraal-platform',
+    message:
+      'Bare package self-references ("kraal-platform") are forbidden in src/. Import directly from relative defining modules.',
+  },
+];
+
+const SELF_PACKAGE_IMPORT_PATTERNS = [
+  {
+    group: ['kraalctl/*', 'kraal-platform/*'],
+    message:
+      'Bare package self-references ("kraalctl/*", "kraal-platform/*") are forbidden in src/. Import directly from relative defining modules.',
+  },
+];
+
+const SHARED_SRC_RESTRICTED_SYNTAX = [
+  {
+    selector: 'ExportAllDeclaration',
+    message:
+      'Re-exports ("export * from ...") are forbidden. Import directly from defining modules.',
+  },
+  {
+    selector: 'ExportNamedDeclaration[source]',
+    message:
+      'Re-exports ("export { ... } from ...") are forbidden. Import directly from defining modules.',
+  },
+  {
+    selector: 'ImportExpression[source.value=/^(kraalctl|kraal-platform)(\\/|$)/]',
+    message:
+      'Dynamic bare package self-references ("kraalctl", "kraal-platform") are forbidden in src/.',
+  },
+];
+
 export default tseslint.config(
   {
     ignores: ['dist/**', 'node_modules/**', 'coverage/**', '.worktrees/**'],
@@ -28,7 +67,6 @@ export default tseslint.config(
         { type: 'mcp', pattern: 'src/mcp' },
         { type: 'bin', pattern: 'src/bin' },
       ],
-      'boundaries/files': [{ pattern: 'src/index.ts', category: 'index' }],
     },
     rules: {
       'boundaries/dependencies': [
@@ -80,16 +118,17 @@ export default tseslint.config(
               from: { element: { type: 'bin' } },
               allow: [{ to: { element: { type: 'cli' } } }, { to: { origin: 'core' } }],
             },
-            {
-              from: { file: { categories: 'index' } },
-              allow: [
-                { to: { element: { types: ['hc', 'node', 'telemetry', 'cli', 'mcp'] } } },
-                { to: { origin: 'core' } },
-              ],
-            },
           ],
         },
       ],
+      'no-restricted-imports': [
+        'error',
+        {
+          paths: [...SELF_PACKAGE_IMPORT_PATHS],
+          patterns: [...SELF_PACKAGE_IMPORT_PATTERNS],
+        },
+      ],
+      'no-restricted-syntax': ['error', ...SHARED_SRC_RESTRICTED_SYNTAX],
     },
   },
   {
@@ -99,22 +138,14 @@ export default tseslint.config(
         'error',
         {
           paths: [
+            ...SELF_PACKAGE_IMPORT_PATHS,
             {
               name: 'commander',
               message: 'Core layers (src/hc, src/node, src/telemetry) must not import "commander".',
             },
-            {
-              name: 'kraal-platform/cli',
-              message:
-                'Core layers (src/hc, src/node, src/telemetry) must not import "kraal-platform/cli".',
-            },
-            {
-              name: 'kraal-platform/mcp',
-              message:
-                'Core layers (src/hc, src/node, src/telemetry) must not import "kraal-platform/mcp".',
-            },
           ],
           patterns: [
+            ...SELF_PACKAGE_IMPORT_PATTERNS,
             {
               group: ['commander/*'],
               message:
@@ -124,11 +155,6 @@ export default tseslint.config(
               group: ['@modelcontextprotocol/*'],
               message:
                 'Core layers (src/hc, src/node, src/telemetry) must not import "@modelcontextprotocol/*".',
-            },
-            {
-              group: ['kraal-platform/cli/*', 'kraal-platform/mcp/*'],
-              message:
-                'Core layers (src/hc, src/node, src/telemetry) must not import CLI or MCP entrypoints.',
             },
             {
               group: ['../cli/*', '../cli/**', '**/cli/*'],
@@ -150,9 +176,10 @@ export default tseslint.config(
       ],
       'no-restricted-syntax': [
         'error',
+        ...SHARED_SRC_RESTRICTED_SYNTAX,
         {
           selector:
-            'ImportExpression[source.value=/^(commander(\\/|$)|@modelcontextprotocol(\\/|$)|kraal-platform\\/(cli|mcp)(\\/|$))/]',
+            'ImportExpression[source.value=/^(commander(\\/|$)|@modelcontextprotocol(\\/|$))/]',
           message:
             'Core layers (src/hc, src/node, src/telemetry) must not dynamically import CLI or MCP packages.',
         },
@@ -166,23 +193,17 @@ export default tseslint.config(
         'error',
         {
           paths: [
+            ...SELF_PACKAGE_IMPORT_PATHS,
             {
               name: 'commander',
               message: 'MCP layer (src/mcp) must not import "commander".',
             },
-            {
-              name: 'kraal-platform/cli',
-              message: 'MCP layer (src/mcp) must not import "kraal-platform/cli".',
-            },
           ],
           patterns: [
+            ...SELF_PACKAGE_IMPORT_PATTERNS,
             {
               group: ['commander/*'],
               message: 'MCP layer (src/mcp) must not import "commander" subpaths.',
-            },
-            {
-              group: ['kraal-platform/cli/*'],
-              message: 'MCP layer (src/mcp) must not import CLI entrypoints.',
             },
             {
               group: ['../cli/*', '../cli/**', '**/cli/*'],
@@ -197,9 +218,9 @@ export default tseslint.config(
       ],
       'no-restricted-syntax': [
         'error',
+        ...SHARED_SRC_RESTRICTED_SYNTAX,
         {
-          selector:
-            'ImportExpression[source.value=/^(commander(\\/|$)|kraal-platform\\/cli(\\/|$))/]',
+          selector: 'ImportExpression[source.value=/^commander(\\/|$)/]',
           message: 'MCP layer (src/mcp) must not dynamically import CLI packages.',
         },
       ],
@@ -212,6 +233,7 @@ export default tseslint.config(
         'error',
         {
           paths: [
+            ...SELF_PACKAGE_IMPORT_PATHS,
             {
               name: 'commander',
               message:
@@ -219,6 +241,7 @@ export default tseslint.config(
             },
           ],
           patterns: [
+            ...SELF_PACKAGE_IMPORT_PATTERNS,
             {
               group: ['commander/*', '@modelcontextprotocol/*'],
               message: 'Bin entrypoint (src/bin) must not directly import CLI/MCP libraries.',
@@ -228,10 +251,24 @@ export default tseslint.config(
       ],
       'no-restricted-syntax': [
         'error',
+        ...SHARED_SRC_RESTRICTED_SYNTAX,
         {
           selector:
             'ImportExpression[source.value=/^(commander(\\/|$)|@modelcontextprotocol(\\/|$))/]',
           message: 'Bin entrypoint (src/bin) must not dynamically import CLI/MCP libraries.',
+        },
+      ],
+    },
+  },
+  {
+    files: ['src/**/index.ts'],
+    rules: {
+      'no-restricted-syntax': [
+        'error',
+        {
+          selector: 'Program',
+          message:
+            'Barrel files (src/**/index.ts) are forbidden. Import directly from defining modules.',
         },
       ],
     },

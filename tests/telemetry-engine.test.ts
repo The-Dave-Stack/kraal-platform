@@ -7,16 +7,15 @@ import { describe, expect, it, vi } from 'vitest';
 import { createHcRunner } from '../src/hc/runner.js';
 import type { HcExecResult, HcRunner } from '../src/hc/runner.js';
 import type { NodeRegistry } from '../src/node/registry.js';
+import { collectFleetTelemetry, createTelemetryEngine } from '../src/telemetry/engine.js';
 import {
   TELEMETRY_DEFAULT_PER_NODE_TIMEOUT_MS,
   TELEMETRY_DEFAULT_TOTAL_TIMEOUT_MS,
   TELEMETRY_ERROR_CODES,
   TELEMETRY_REASON_CODES,
   TELEMETRY_SCHEMA_VERSION,
-  collectFleetTelemetry,
-  createTelemetryEngine,
-} from '../src/telemetry/index.js';
-import type { TelemetryNodeOutcome, TelemetrySource } from '../src/telemetry/index.js';
+} from '../src/telemetry/types.js';
+import type { TelemetryNodeOutcome, TelemetrySource } from '../src/telemetry/types.js';
 
 function okExec(stdout: string, durationMs = 10): HcExecResult {
   return { stdout, stderr: '', exitCode: 0, durationMs };

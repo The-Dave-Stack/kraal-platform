@@ -5,7 +5,6 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
-import { assertValidNodeName as assertValidNodeNameFromIndex } from '../src/hc/index.js';
 import { assertValidNodeName, computeRemoteTimeoutSecs, createHcRunner } from '../src/hc/runner.js';
 import type { ExecFileFn } from '../src/hc/runner.js';
 
@@ -345,8 +344,7 @@ if (mode === '--mode-sleep') {
     expect(mockExecFile.mock.calls[0]?.[0]).toBe('hc');
   });
 
-  it('exports canonical assertValidNodeName from both runner and hc barrel', () => {
-    expect(assertValidNodeNameFromIndex).toBe(assertValidNodeName);
+  it('exports canonical assertValidNodeName from hc runner', () => {
     expect(() => assertValidNodeName('node-1')).not.toThrow();
     expect(() => assertValidNodeName('bad node')).toThrow(/Invalid node name/);
     expect(() => assertValidNodeName('-flag')).toThrow(/Invalid node name/);

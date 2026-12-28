@@ -20,8 +20,12 @@ import type { NodesStatusError, NodesStatusReport } from '../src/node/status-typ
 interface PackageJson {
   name: string;
   version: string;
+  license?: string;
   bin: Record<string, string>;
-  exports: Record<string, { types: string; default: string }>;
+  files?: string[];
+  main?: unknown;
+  types?: unknown;
+  exports?: unknown;
 }
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -666,28 +670,36 @@ describe('M2-E2 Wave 2 cross-lane seams (l010 Commander + l020 hardening/HcRunne
     );
   });
 
-  describe('package exports seam (l010 + l020 + l030 compiled dist modules)', () => {
-    it('exports and interoperates getNodesStatus, runNodeChecks, createHcRunner, assertValidNodeName, reason codes, and runCli', async () => {
-      expect(pkg.exports['./node']?.default).toBe('./dist/node/index.js');
-      expect(pkg.exports['./hc']?.default).toBe('./dist/hc/index.js');
-      expect(pkg.exports['./cli']?.default).toBe('./dist/cli/run.js');
+  describe('bin-only package contract & compiled dist modules seam', () => {
+    it('exposes bin-only CLI entrypoints without library exports and interoperates compiled dist defining modules', async () => {
+      expect(pkg.exports).toBeUndefined();
+      expect(pkg.main).toBeUndefined();
+      expect(pkg.types).toBeUndefined();
+      expect(pkg.bin['kraalctl']).toBe('./dist/bin/kraalctl.js');
+      expect(pkg.bin['krl']).toBe('./dist/bin/kraalctl.js');
 
-      const nodeMod = (await import(
-        pathToFileURL(resolve(repoRoot, 'dist/node/index.js')).href
-      )) as typeof import('../src/node/index.js');
+      const nodeStatusMod = (await import(
+        pathToFileURL(resolve(repoRoot, 'dist/node/status.js')).href
+      )) as typeof import('../src/node/status.js');
+      const nodeChecksMod = (await import(
+        pathToFileURL(resolve(repoRoot, 'dist/node/checks.js')).href
+      )) as typeof import('../src/node/checks.js');
+      const reasonCodesMod = (await import(
+        pathToFileURL(resolve(repoRoot, 'dist/node/reason-codes.js')).href
+      )) as typeof import('../src/node/reason-codes.js');
       const hcMod = (await import(
-        pathToFileURL(resolve(repoRoot, 'dist/hc/index.js')).href
-      )) as typeof import('../src/hc/index.js');
+        pathToFileURL(resolve(repoRoot, 'dist/hc/runner.js')).href
+      )) as typeof import('../src/hc/runner.js');
       const cliMod = (await import(
         pathToFileURL(resolve(repoRoot, 'dist/cli/run.js')).href
       )) as typeof import('../src/cli/run.js');
 
-      expect(typeof nodeMod.getNodesStatus).toBe('function');
-      expect(typeof nodeMod.runNodeChecks).toBe('function');
+      expect(typeof nodeStatusMod.getNodesStatus).toBe('function');
+      expect(typeof nodeChecksMod.runNodeChecks).toBe('function');
       expect(typeof hcMod.createHcRunner).toBe('function');
       expect(typeof hcMod.assertValidNodeName).toBe('function');
-      expect(typeof nodeMod.CHECK_REASON_CODES).toBe('object');
-      expect(typeof nodeMod.NODE_STATUS_REASON_CODES).toBe('object');
+      expect(typeof reasonCodesMod.CHECK_REASON_CODES).toBe('object');
+      expect(typeof reasonCodesMod.NODE_STATUS_REASON_CODES).toBe('object');
       expect(typeof cliMod.runCli).toBe('function');
 
       // Assert cross-module interoperability against real stub hc binary
@@ -700,19 +712,21 @@ describe('M2-E2 Wave 2 cross-lane seams (l010 Commander + l020 hardening/HcRunne
       process.env['KRAAL_NODES_FILE'] = nodesFile;
 
       try {
-        const statusRes = await nodeMod.getNodesStatus(runner, { nodesFile });
+        const statusRes = await nodeStatusMod.getNodesStatus(runner, { nodesFile });
         expect(statusRes.ok).toBe(true);
         if (statusRes.ok) {
           expect(statusRes.nodes).toHaveLength(1);
           expect(statusRes.nodes[0]?.name).toBe('seam-node-1');
           expect(statusRes.nodes[0]?.status).toBe('online');
-          expect(statusRes.nodes[0]?.reasonCode).toBe(nodeMod.NODE_STATUS_REASON_CODES.ONLINE);
+          expect(statusRes.nodes[0]?.reasonCode).toBe(
+            reasonCodesMod.NODE_STATUS_REASON_CODES.ONLINE,
+          );
         }
 
-        const checkReport = await nodeMod.runNodeChecks('seam-node-1', runner);
+        const checkReport = await nodeChecksMod.runNodeChecks('seam-node-1', runner);
         expect(checkReport.node).toBe('seam-node-1');
         expect(checkReport.overallStatus).toBe('pass');
-        expect(checkReport.checks[0]?.reasonCode).toBe(nodeMod.CHECK_REASON_CODES.OK);
+        expect(checkReport.checks[0]?.reasonCode).toBe(reasonCodesMod.CHECK_REASON_CODES.OK);
 
         let capturedOut = '';
         let capturedErr = '';
@@ -731,7 +745,9 @@ describe('M2-E2 Wave 2 cross-lane seams (l010 Commander + l020 hardening/HcRunne
         expect(capturedErr).toBe('');
         const parsedCliStatus = JSON.parse(capturedOut) as NodesStatusReport;
         expect(parsedCliStatus.ok).toBe(true);
-        expect(parsedCliStatus.nodes[0]?.reasonCode).toBe(nodeMod.NODE_STATUS_REASON_CODES.ONLINE);
+        expect(parsedCliStatus.nodes[0]?.reasonCode).toBe(
+          reasonCodesMod.NODE_STATUS_REASON_CODES.ONLINE,
+        );
       } finally {
         if (prevNodesFile === undefined) {
           delete process.env['KRAAL_NODES_FILE'];

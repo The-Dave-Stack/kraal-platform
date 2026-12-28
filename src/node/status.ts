@@ -3,13 +3,13 @@ import { performance } from 'node:perf_hooks';
 import { detectHcError, parseMachineList } from '../hc/protocol.js';
 import type { HcMachine } from '../hc/protocol.js';
 import type { HcExecResult, HcRunner } from '../hc/runner.js';
+import { NODE_STATUS_REASON_CODES } from './reason-codes.js';
 import { loadNodeRegistry, validateNodeRegistry } from './registry.js';
 import { sanitizeToken } from './sanitize.js';
 import {
   DEFAULT_PER_NODE_TIMEOUT_MS,
   DEFAULT_TOTAL_TIMEOUT_MS,
   NODE_STATUS_ERROR_CODES,
-  NODE_STATUS_REASON_CODES,
   NODE_STATUS_SCHEMA_VERSION,
 } from './status-types.js';
 import type {
