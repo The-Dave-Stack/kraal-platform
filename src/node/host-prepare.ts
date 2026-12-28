@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
 import { access } from 'node:fs/promises';
 
+import { redactSecrets } from './checks/utils.js';
 import { LIFECYCLE_SCHEMA_VERSION } from './lifecycle-types.js';
 import type {
   ApplyResult,
@@ -51,19 +52,24 @@ interface ExecutablePlanStep {
   };
 }
 
-const HOME_PATH_RE = /\/(?:home|Users)\/[A-Za-z0-9._-]+/g;
-const SECRET_TOKEN_RE =
-  /\b(?:ghp_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|sk-[A-Za-z0-9_-]{16,})\b/g;
-const BEARER_TOKEN_RE = /\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi;
-const IPV4_RE = /\b(?:\d{1,3}\.){3}\d{1,3}(?:\/\d{1,2})?\b/g;
-const ALLOWED_CIDR_SET = new Set<string>(RFC1918_CIDRS);
+const RFC1918_PLACEHOLDERS: ReadonlyArray<readonly [RegExp, string, string]> = RFC1918_CIDRS.map(
+  (cidr, idx) => [
+    new RegExp(`(?<![\\d.])${cidr.replace(/\./g, '\\.')}(?!\\d)`, 'g'),
+    `__KRAAL_RFC1918_CIDR_${idx}__`,
+    cidr,
+  ],
+);
 
 export function sanitizeHostText(text: string): string {
-  return text
-    .replace(HOME_PATH_RE, '~')
-    .replace(SECRET_TOKEN_RE, '<redacted>')
-    .replace(BEARER_TOKEN_RE, 'Bearer <redacted>')
-    .replace(IPV4_RE, (match) => (ALLOWED_CIDR_SET.has(match) ? match : '<redacted-ip>'));
+  let guarded = text;
+  for (const [pattern, placeholder] of RFC1918_PLACEHOLDERS) {
+    guarded = guarded.replace(pattern, placeholder);
+  }
+  let redacted = redactSecrets(guarded);
+  for (const [, placeholder, cidr] of RFC1918_PLACEHOLDERS) {
+    redacted = redacted.replaceAll(placeholder, cidr);
+  }
+  return redacted;
 }
 
 export function defaultLocalCommandRunner(

@@ -1,7 +1,19 @@
-import { execFileSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readlinkSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 
 import { describe, expect, it, vi } from 'vitest';
 
@@ -12,6 +24,7 @@ import {
   DEFAULT_PINNED_SYNC_TARGETS,
   NODE_SYNC_ERROR_CODES,
   buildSafetyProbeScript,
+  buildVersionProbeScript,
   evaluateNodeSyncSafety,
   runNodeSync,
   validatePinnedSyncTargets,
@@ -559,6 +572,7 @@ describe('full rollback and rollback-failure reporting (E4-13)', () => {
             buildProbeStdout({
               KRAALCTL_VERSION: 'v0.0.9',
               PARALLEL_WORK_VERSION: 'v0.22.0',
+              TELEMETRY_COLLECTOR_VERSION: 'v0.0.1',
               COOKOUT_VERSION: 'v0.28.0',
             }),
           );
@@ -614,6 +628,7 @@ describe('full rollback and rollback-failure reporting (E4-13)', () => {
             buildProbeStdout({
               KRAALCTL_VERSION: 'v0.0.9',
               PARALLEL_WORK_VERSION: 'v0.22.0',
+              TELEMETRY_COLLECTOR_VERSION: 'v0.0.1',
               COOKOUT_VERSION: 'v0.28.0',
             }),
           );
@@ -821,6 +836,7 @@ describe('safety probe script, snapshot, telemetry installer & rollback propagat
           return okExec(
             buildProbeStdout({
               TELEMETRY_COLLECTOR_VERSION: 'v0.0.1',
+              COOKOUT_VERSION: 'v0.28.0',
             }),
           );
         }
@@ -848,13 +864,470 @@ describe('safety probe script, snapshot, telemetry installer & rollback propagat
 
     const telemetryStep = applyRes?.steps.find((s) => s.id === 'sync-telemetry-collector');
     expect(telemetryStep?.command).toContain('scripts/telemetry/install.sh');
+    expect(telemetryStep?.command).toContain(
+      'command -v bash >/dev/null 2>&1 && bash "$_installer"',
+    );
     expect(telemetryStep?.command).not.toContain('kraal-telemetry-install');
 
-    const rollbackConfigsCmd = applyRes?.rollback?.commands[0] ?? '';
-    const rollbackUnitsCmd = applyRes?.rollback?.commands[1] ?? '';
+    const rollbackCmds = applyRes?.rollback?.commands ?? [];
+    const rollbackConfigsIdx = rollbackCmds.findIndex((c) => c.includes('claude-settings.json'));
+    const rollbackCookoutIdx = rollbackCmds.findIndex((c) => c.includes('cookout.bin'));
+    const rollbackUnitsIdx = rollbackCmds.findIndex((c) => c.includes('daemon-reload'));
+    expect(rollbackConfigsIdx).toBeGreaterThanOrEqual(0);
+    expect(rollbackCookoutIdx).toBeGreaterThanOrEqual(0);
+    expect(rollbackUnitsIdx).toBeGreaterThan(rollbackCookoutIdx);
+
+    const rollbackConfigsCmd = rollbackCmds[rollbackConfigsIdx] ?? '';
+    const rollbackCookoutCmd = rollbackCmds[rollbackCookoutIdx] ?? '';
+    const rollbackUnitsCmd = rollbackCmds[rollbackUnitsIdx] ?? '';
     expect(rollbackConfigsCmd).not.toContain('; true');
     expect(rollbackConfigsCmd).toContain('|| exit 1');
+    expect(rollbackCookoutCmd).toContain('|| exit 1');
+    expect(rollbackCookoutCmd).not.toContain('--version');
     expect(rollbackUnitsCmd).toContain('|| exit 1');
     expect(rollbackUnitsCmd).toContain('fi && systemctl --user daemon-reload');
+  });
+
+  it('probes telemetry collector in install.sh default XDG_DATA_HOME bin dir and falls back to ~/.local/bin', () => {
+    const root = mkdtempSync(join(tmpdir(), 'kraal-ver-probe-'));
+    try {
+      const homeDir = join(root, 'home');
+      const xdgData = join(root, 'xdg-data');
+      const defaultBinDir = join(xdgData, 'kraal', 'telemetry', 'bin');
+      mkdirSync(defaultBinDir, { recursive: true });
+      mkdirSync(homeDir, { recursive: true });
+
+      const statusline = join(defaultBinDir, 'kraal-telemetry-statusline');
+      writeFileSync(statusline, '#!/bin/sh\necho "v0.1.0"\n', 'utf8');
+      chmodSync(statusline, 0o755);
+
+      const script = buildVersionProbeScript({
+        cookoutBinary: 'cookout',
+        cookoutService: 'cookout-runner.service',
+        parallelWorkDir: join(root, 'pw'),
+        storeDir: join(root, 'store'),
+        syncedRepoDirs: [],
+        claudeSettingsPath: join(root, 'claude.json'),
+        agySettingsPath: join(root, 'agy.json'),
+      });
+
+      const outDefault = execFileSync('sh', ['-c', script], {
+        encoding: 'utf8',
+        env: { ...process.env, HOME: homeDir, XDG_DATA_HOME: xdgData },
+      });
+      expect(outDefault).toContain('TELEMETRY_COLLECTOR_VERSION=v0.1.0');
+
+      // Remove from XDG_DATA_HOME and place in ~/.local/bin -> fallback must detect it
+      rmSync(statusline, { force: true });
+      const fallbackBinDir = join(homeDir, '.local', 'bin');
+      mkdirSync(fallbackBinDir, { recursive: true });
+      const fallbackBin = join(fallbackBinDir, 'kraal-telemetry-statusline');
+      writeFileSync(fallbackBin, '#!/bin/sh\necho "v0.1.0"\n', 'utf8');
+      chmodSync(fallbackBin, 0o755);
+
+      const outFallback = execFileSync('sh', ['-c', script], {
+        encoding: 'utf8',
+        env: { ...process.env, HOME: homeDir, XDG_DATA_HOME: xdgData },
+      });
+      expect(outFallback).toContain('TELEMETRY_COLLECTOR_VERSION=v0.1.0');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('executes generated sync-telemetry-collector command under /bin/sh against real scripts/telemetry/install.sh via bash', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'kraal-tel-sync-'));
+    try {
+      let capturedCmd = '';
+      const hc: HcRunner = {
+        machineLs: vi.fn(async () =>
+          okExec(machinesJson([{ name: 'node-1', state: 'connected' }])),
+        ),
+        execOnNode: vi.fn(async (_node, args) => {
+          const script = args[2] ?? '';
+          if (script.includes('KRAALCTL_VERSION=')) {
+            return okExec(buildProbeStdout({ TELEMETRY_COLLECTOR_VERSION: 'v0.0.1' }));
+          }
+          if (script.includes('epicsReadable')) {
+            return okExec(JSON.stringify(buildSafeSnapshot()));
+          }
+          if (script.includes('scripts/telemetry/install.sh')) {
+            capturedCmd = script;
+          }
+          return okExec('ok');
+        }),
+      };
+
+      await runNodeSync(hc, {
+        node: 'node-1',
+        all: false,
+        apply: true,
+        allowIdleAgents: false,
+        json: true,
+      });
+
+      expect(capturedCmd).toContain('bash "$_installer"');
+
+      // Build a fake kraalctl binary layout pointing at the real repo's scripts/telemetry/install.sh
+      const repoRoot = resolve('.');
+      const fakeDistBin = join(root, 'pkg', 'dist', 'bin');
+      const fakeBinDir = join(root, 'bin');
+      const fakeHome = join(root, 'home');
+      const fakeXdgData = join(root, 'xdg-data');
+      const fakeXdgConfig = join(root, 'xdg-config');
+      mkdirSync(fakeDistBin, { recursive: true });
+      mkdirSync(fakeBinDir, { recursive: true });
+      mkdirSync(join(fakeHome, '.claude'), { recursive: true });
+      mkdirSync(fakeXdgData, { recursive: true });
+      mkdirSync(fakeXdgConfig, { recursive: true });
+      symlinkSync(join(repoRoot, 'scripts'), join(root, 'pkg', 'scripts'));
+      const fakeKraalctl = join(fakeDistBin, 'kraalctl.js');
+      writeFileSync(fakeKraalctl, '#!/bin/sh\necho "v0.1.0"\n', 'utf8');
+      chmodSync(fakeKraalctl, 0o755);
+      symlinkSync(fakeKraalctl, join(fakeBinDir, 'kraalctl'));
+
+      const runRes = spawnSync('sh', ['-c', capturedCmd], {
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          HOME: fakeHome,
+          XDG_DATA_HOME: fakeXdgData,
+          XDG_CONFIG_HOME: fakeXdgConfig,
+          PATH: `${fakeBinDir}:${process.env['PATH'] ?? ''}`,
+        },
+      });
+
+      expect(runRes.status).toBe(0);
+      expect(
+        existsSync(join(fakeXdgData, 'kraal', 'telemetry', 'bin', 'kraal-telemetry-statusline')),
+      ).toBe(true);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('sync-portable-profile fails closed on malformed/non-object settings.json and preserves symlink target & 0600 mode', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'kraal-profile-merge-'));
+    try {
+      const claudeSettingsPath = join(root, 'claude', 'settings.json');
+      const agySettingsPath = join(root, 'agy', 'settings.json');
+      let capturedMergeCmd = '';
+
+      const hc: HcRunner = {
+        machineLs: vi.fn(async () =>
+          okExec(machinesJson([{ name: 'node-1', state: 'connected' }])),
+        ),
+        execOnNode: vi.fn(async (_node, args) => {
+          const script = args[2] ?? '';
+          if (script.includes('KRAALCTL_VERSION=')) {
+            return okExec(
+              buildProbeStdout({
+                PORTABLE_PROFILE_JSON: JSON.stringify({
+                  claude: { disableClaudeAiConnectors: false },
+                  agy: null,
+                }),
+              }),
+            );
+          }
+          if (script.includes('epicsReadable')) {
+            return okExec(JSON.stringify(buildSafeSnapshot()));
+          }
+          if (script.includes('mergeFile')) {
+            capturedMergeCmd = script;
+          }
+          return okExec('ok');
+        }),
+      };
+
+      await runNodeSync(hc, {
+        node: 'node-1',
+        all: false,
+        apply: true,
+        allowIdleAgents: false,
+        json: true,
+        nodeConfigs: {
+          'node-1': { claudeSettingsPath, agySettingsPath },
+        },
+      });
+
+      expect(capturedMergeCmd).toContain('mergeFile');
+
+      // (a) Malformed settings.json -> must fail closed and leave file intact
+      mkdirSync(join(root, 'claude'), { recursive: true });
+      const malformedContent = '{ "statusLine": "keep-me", broken';
+      writeFileSync(claudeSettingsPath, malformedContent, 'utf8');
+
+      const malformedRes = spawnSync('sh', ['-c', capturedMergeCmd], { encoding: 'utf8' });
+      expect(malformedRes.status).not.toBe(0);
+      expect(readFileSync(claudeSettingsPath, 'utf8')).toBe(malformedContent);
+
+      // (b) Non-object JSON root -> must fail closed and leave file intact
+      const arrayContent = '["not-an-object"]\n';
+      writeFileSync(claudeSettingsPath, arrayContent, 'utf8');
+
+      const arrayRes = spawnSync('sh', ['-c', capturedMergeCmd], { encoding: 'utf8' });
+      expect(arrayRes.status).not.toBe(0);
+      expect(readFileSync(claudeSettingsPath, 'utf8')).toBe(arrayContent);
+
+      // (c) Symlinked 0600 settings.json -> must preserve symlink, 0600 mode, and node-local keys
+      rmSync(claudeSettingsPath, { force: true });
+      const realDir = join(root, 'real-secrets');
+      mkdirSync(realDir, { recursive: true });
+      const realTarget = join(realDir, 'claude-settings.json');
+      writeFileSync(
+        realTarget,
+        JSON.stringify({
+          statusLine: { command: '/usr/local/bin/my-statusline' },
+          hooks: { preToolUse: ['keep'] },
+          disableClaudeAiConnectors: false,
+        }),
+        { encoding: 'utf8', mode: 0o600 },
+      );
+      chmodSync(realTarget, 0o600);
+      symlinkSync(realTarget, claudeSettingsPath);
+
+      const symlinkRes = spawnSync('sh', ['-c', capturedMergeCmd], { encoding: 'utf8' });
+      expect(symlinkRes.status).toBe(0);
+      expect(lstatSync(claudeSettingsPath).isSymbolicLink()).toBe(true);
+      expect(readlinkSync(claudeSettingsPath)).toBe(realTarget);
+      expect(statSync(realTarget).mode & 0o777).toBe(0o600);
+
+      const merged = JSON.parse(readFileSync(realTarget, 'utf8')) as Record<string, unknown>;
+      expect(merged['disableClaudeAiConnectors']).toBe(true);
+      expect(merged['statusLine']).toEqual({ command: '/usr/local/bin/my-statusline' });
+      expect(merged['hooks']).toEqual({ preToolUse: ['keep'] });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('fails closed on corrupt telemetry with stale hc idle, unlabeled live claude process, and EACCES store/repo dirs', () => {
+    const root = mkdtempSync(join(tmpdir(), 'kraal-safety-b3-'));
+    let fakeClaudeProc: ReturnType<typeof spawn> | null = null;
+    const lockedStoreParent = join(root, 'locked-store-parent');
+    const lockedRepoParent = join(root, 'locked-repo-parent');
+    try {
+      const binDir = join(root, 'bin');
+      const stateHome = join(root, 'state');
+      const telDir = join(stateHome, 'kraal', 'telemetry', 'agents');
+      const storeDir = join(lockedStoreParent, 'store');
+      const repoDir = join(lockedRepoParent, 'repo');
+      mkdirSync(binDir, { recursive: true });
+      mkdirSync(telDir, { recursive: true });
+      mkdirSync(storeDir, { recursive: true });
+      mkdirSync(repoDir, { recursive: true });
+
+      // Corrupt telemetry file for t10 while hc reports stale 'idle'
+      writeFileSync(join(telDir, 't10.json'), '{corrupt-json', 'utf8');
+
+      // Spawn a real temp process named 'claude' so /proc/<pid>/stat has comm === "claude"
+      const fakeClaudeBin = join(binDir, 'claude');
+      writeFileSync(fakeClaudeBin, '#!/bin/sh\nsleep 30\n', 'utf8');
+      chmodSync(fakeClaudeBin, 0o755);
+      fakeClaudeProc = spawn(fakeClaudeBin, [], { stdio: 'ignore' });
+      const claudePid = fakeClaudeProc.pid!;
+
+      const hcLsPayload = JSON.stringify({
+        terminals: [
+          { address: 't10', name: 'corrupt-tel-agent', state: 'live', status: 'idle' },
+          { address: 't20', name: 'unlabeled-claude', state: 'live', status: null },
+        ],
+      });
+      const hcGetT20Payload = JSON.stringify({
+        address: 't20',
+        pid: claudePid,
+        foreground: { pid: claudePid },
+      });
+      const fakeHc = join(binDir, 'hc');
+      writeFileSync(
+        fakeHc,
+        [
+          '#!/bin/sh',
+          'if [ "$1" = "ls" ]; then',
+          `  printf '%s\\n' '${hcLsPayload}'`,
+          'elif [ "$1" = "get" ] && [ "$2" = "t20" ]; then',
+          `  printf '%s\\n' '${hcGetT20Payload}'`,
+          'else',
+          '  printf "{}\\n"',
+          'fi',
+        ].join('\n'),
+        'utf8',
+      );
+      chmodSync(fakeHc, 0o755);
+
+      // Lock store & repo parent dirs to trigger EACCES on non-root systems
+      const isRoot = typeof process.getuid === 'function' && process.getuid() === 0;
+      if (!isRoot) {
+        chmodSync(lockedStoreParent, 0o000);
+        chmodSync(lockedRepoParent, 0o000);
+      }
+
+      const script = buildSafetyProbeScript({
+        cookoutBinary: 'cookout',
+        cookoutService: 'cookout-runner.service',
+        parallelWorkDir: repoDir,
+        storeDir,
+        syncedRepoDirs: [],
+        claudeSettingsPath: join(root, 'claude.json'),
+        agySettingsPath: join(root, 'agy.json'),
+      });
+
+      const stdout = execFileSync('sh', ['-c', script], {
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          PATH: `${binDir}:${process.env['PATH'] ?? ''}`,
+          XDG_STATE_HOME: stateHome,
+        },
+      });
+
+      const snapshot = JSON.parse(stdout) as NodeSyncSafetySnapshot;
+      expect(snapshot.agentsReadable).toBe(true);
+      // t10 must emit state: null (NOT fall back to hc 'idle'); t20 unlabeled live claude must be detected with state: null
+      expect(snapshot.agents).toEqual([
+        { name: 'corrupt-tel-agent', state: null },
+        { name: 'unlabeled-claude', state: null },
+      ]);
+
+      if (!isRoot) {
+        expect(snapshot.epicsReadable).toBe(false);
+        expect(snapshot.reposReadable).toBe(false);
+      }
+
+      // evaluateNodeSyncSafety must fail closed on corrupt telemetry + unlabeled agent even with allowIdleAgents: true
+      const safetyAgents = evaluateNodeSyncSafety(
+        { ...snapshot, epicsReadable: true, reposReadable: true, repos: [] },
+        { allowIdleAgents: true },
+      );
+      expect(safetyAgents.safe).toBe(false);
+      expect(safetyAgents.code).toBe(NODE_SYNC_ERROR_CODES.SAFETY_UNREADABLE_TELEMETRY);
+    } finally {
+      try {
+        chmodSync(lockedStoreParent, 0o755);
+      } catch {
+        // best-effort restore
+      }
+      try {
+        chmodSync(lockedRepoParent, 0o755);
+      } catch {
+        // best-effort restore
+      }
+      if (fakeClaudeProc && fakeClaudeProc.pid) {
+        try {
+          fakeClaudeProc.kill('SIGKILL');
+        } catch {
+          // already exited
+        }
+      }
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('rolls back only mutated domains when step 1 fails, and removes newly created settings.json on rollback', async () => {
+    // Part 1: When sync-kraalctl (step 1) fails, untouched domains (configs, cookout, units, plugins) must NOT run
+    const hcStep1Fail: HcRunner = {
+      machineLs: vi.fn(async () => okExec(machinesJson([{ name: 'node-1', state: 'connected' }]))),
+      execOnNode: vi.fn(async (_node, args) => {
+        const script = args[2] ?? '';
+        if (script.includes('KRAALCTL_VERSION=')) {
+          return okExec(
+            buildProbeStdout({
+              KRAALCTL_VERSION: 'v0.0.9',
+              COOKOUT_VERSION: 'v0.28.0',
+            }),
+          );
+        }
+        if (script.includes('epicsReadable')) {
+          return okExec(JSON.stringify(buildSafeSnapshot()));
+        }
+        if (script.includes('npm install -g') && script.includes('kraalctl@v0.1.0')) {
+          return failExec(1, 'npm install failed');
+        }
+        return okExec('ok');
+      }),
+    };
+
+    const failReport = await runNodeSync(hcStep1Fail, {
+      node: 'node-1',
+      all: false,
+      apply: true,
+      allowIdleAgents: false,
+      json: true,
+    });
+    const step1RollbackCmds = failReport.applyResults?.[0]?.rollback?.commands ?? [];
+    expect(step1RollbackCmds).toHaveLength(1);
+    expect(step1RollbackCmds[0]).toContain('kraalctl@v0.0.9');
+
+    // Part 2: Snapshot + sync-portable-profile + rollback-configs removes a newly created settings.json
+    const root = mkdtempSync(join(tmpdir(), 'kraal-rb-absent-'));
+    try {
+      const fakeHome = join(root, 'home');
+      mkdirSync(fakeHome, { recursive: true });
+      const claudeSettingsPath = join(fakeHome, '.claude', 'settings.json');
+      const agySettingsPath = join(fakeHome, '.gemini', 'antigravity-cli', 'settings.json');
+      let snapshotCmd = '';
+      let mergeCmd = '';
+      let rollbackConfigsCmd = '';
+
+      const hcCapture: HcRunner = {
+        machineLs: vi.fn(async () =>
+          okExec(machinesJson([{ name: 'node-1', state: 'connected' }])),
+        ),
+        execOnNode: vi.fn(async (_node, args) => {
+          const script = args[2] ?? '';
+          if (script.includes('KRAALCTL_VERSION=')) {
+            return okExec(
+              buildProbeStdout({
+                PORTABLE_PROFILE_JSON: JSON.stringify({ claude: null, agy: null }),
+              }),
+            );
+          }
+          if (script.includes('epicsReadable')) {
+            return okExec(JSON.stringify(buildSafeSnapshot()));
+          }
+          if (script.includes('claude-settings.absent') && script.includes('mkdir -p')) {
+            snapshotCmd = script;
+          } else if (script.includes('mergeFile')) {
+            mergeCmd = script;
+          } else if (
+            script.includes('systemctl --user is-active') &&
+            script.includes('JSON.parse')
+          ) {
+            return failExec(1, 'force rollback');
+          } else if (script.includes('claude-settings.absent') && script.includes('rm -f')) {
+            rollbackConfigsCmd = script;
+          }
+          return okExec('ok');
+        }),
+      };
+
+      await runNodeSync(hcCapture, {
+        node: 'node-1',
+        all: false,
+        apply: true,
+        allowIdleAgents: false,
+        json: true,
+        nodeConfigs: {
+          'node-1': { claudeSettingsPath, agySettingsPath },
+        },
+      });
+
+      expect(snapshotCmd).toContain('claude-settings.absent');
+      expect(mergeCmd).toContain('mergeFile');
+      expect(rollbackConfigsCmd).toContain('claude-settings.absent');
+
+      const env = { ...process.env, HOME: fakeHome };
+      expect(spawnSync('sh', ['-c', snapshotCmd], { env, encoding: 'utf8' }).status).toBe(0);
+      expect(existsSync(claudeSettingsPath)).toBe(false);
+
+      expect(spawnSync('sh', ['-c', mergeCmd], { env, encoding: 'utf8' }).status).toBe(0);
+      expect(existsSync(claudeSettingsPath)).toBe(true);
+      expect(statSync(claudeSettingsPath).mode & 0o777).toBe(0o600);
+
+      expect(spawnSync('sh', ['-c', rollbackConfigsCmd], { env, encoding: 'utf8' }).status).toBe(0);
+      expect(existsSync(claudeSettingsPath)).toBe(false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });
