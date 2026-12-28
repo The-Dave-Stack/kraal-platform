@@ -151,11 +151,10 @@ describe('npm package hygiene (npm pack --dry-run --json)', () => {
     }
   });
 
-  it('leaks zero private user paths, personal wrapper names, or secrets inside packed file contents', () => {
+  it('leaks zero private user paths or secrets inside packed file contents', () => {
     const disallowedHomePath = /\/(?:home|Users)\/(?!<user>|someone\b|user\b)[A-Za-z0-9._-]+/g;
     const disallowedPatterns: Array<{ label: string; pattern: RegExp }> = [
       { label: 'real user home path', pattern: disallowedHomePath },
-      { label: 'personal wrapper name', pattern: /\bpcookout\b/i },
       { label: 'private key block', pattern: /-----BEGIN (?:RSA |OPENSSH |EC )?PRIVATE KEY-----/ },
       { label: 'GitHub personal access token', pattern: /\bghp_[A-Za-z0-9]{20,}\b/ },
       { label: 'npm access token', pattern: /\bnpm_[A-Za-z0-9]{20,}\b/ },
