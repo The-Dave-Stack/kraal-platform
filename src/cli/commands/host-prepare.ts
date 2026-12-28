@@ -1,31 +1,24 @@
 import { Option } from 'commander';
 import type { Command } from 'commander';
 
-import { LIFECYCLE_SCHEMA_VERSION } from '../../node/lifecycle-types.js';
+import {
+  exitCodeForHostPrepare,
+  formatHostPrepareHuman,
+  formatHostPrepareJson,
+  runHostPrepare,
+} from '../../node/host-prepare.js';
 import type { CliRuntime, HostPrepareHandler } from '../types.js';
 
 export const defaultHostPrepareHandler: HostPrepareHandler = async (options, { io }) => {
-  const message = 'host prepare is not yet implemented.';
+  const result = await runHostPrepare({ apply: options.apply });
   if (options.json) {
-    io.stdout(
-      `${JSON.stringify(
-        {
-          ok: false,
-          schemaVersion: LIFECYCLE_SCHEMA_VERSION,
-          command: 'host prepare',
-          error: {
-            code: 'NOT_IMPLEMENTED',
-            message,
-          },
-        },
-        null,
-        2,
-      )}\n`,
-    );
+    io.stdout(formatHostPrepareJson(result));
+  } else if (result.ok) {
+    io.stdout(formatHostPrepareHuman(result));
   } else {
-    io.stderr(`Error [NOT_IMPLEMENTED]: ${message}\n`);
+    io.stderr(formatHostPrepareHuman(result));
   }
-  return 1;
+  return exitCodeForHostPrepare(result);
 };
 
 export function registerHostPrepareCommand(hostCommand: Command, runtime: CliRuntime): Command {

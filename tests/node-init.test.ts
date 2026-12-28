@@ -1,0 +1,388 @@
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+
+import type { LocalCommandResult, LocalCommandRunner } from '../src/node/host-prepare.js';
+import {
+  exitCodeForNodeInit,
+  formatNodeInitHuman,
+  formatNodeInitJson,
+  runNodeInit,
+} from '../src/node/node-init.js';
+import { loadNodeRegistry } from '../src/node/registry.js';
+
+interface RecordedCall {
+  command: string;
+  args: readonly string[];
+}
+
+function createMockRunner(overrides: Record<string, LocalCommandResult> = {}): {
+  runner: LocalCommandRunner;
+  calls: RecordedCall[];
+} {
+  const calls: RecordedCall[] = [];
+  const defaults: Record<string, LocalCommandResult> = {
+    'incus --version': { stdout: '6.8\n', stderr: '', exitCode: 0 },
+    'hc machine ls --json': { stdout: '[]\n', stderr: '', exitCode: 0 },
+  };
+
+  const runner: LocalCommandRunner = async (command, args) => {
+    calls.push({ command, args });
+    const key = [command, ...args].join(' ');
+    if (overrides[key]) {
+      return overrides[key]!;
+    }
+    if (command === 'incus' && args[0] === 'info') {
+      return { stdout: '', stderr: 'Error: Instance not found', exitCode: 1 };
+    }
+    if (defaults[key]) {
+      return defaults[key]!;
+    }
+    return { stdout: '', stderr: '', exitCode: 0 };
+  };
+
+  return { runner, calls };
+}
+
+describe('node init (E4-06, E4-07, E4-08)', () => {
+  let tempDir: string;
+  let nodesFile: string;
+
+  beforeEach(async () => {
+    tempDir = await mkdtemp(join(tmpdir(), 'kraal-node-init-'));
+    nodesFile = join(tempDir, 'nodes.json');
+  });
+
+  afterEach(async () => {
+    await rm(tempDir, { recursive: true, force: true });
+  });
+
+  it('plans incus node initialization in dry-run by default with 0 mutations and correct step ordering (E4-06, D-W2-3)', async () => {
+    const { runner, calls } = createMockRunner();
+    const result = await runNodeInit({
+      node: 'kraal-vm-1',
+      type: 'incus',
+      nodesFile,
+      runner,
+    });
+
+    expect(result.ok).toBe(true);
+    expect(exitCodeForNodeInit(result)).toBe(0);
+    expect(result.schemaVersion).toBe('1');
+    expect(result.command).toBe('node init');
+    expect(result.mode).toBe('dry-run');
+    expect(result.nodeType).toBe('incus');
+    expect(result.target).toBe('kraal-vm-1');
+
+    // No mutating calls in dry-run
+    expect(
+      calls.every(
+        (c) => c.args[0] === '--version' || c.args[0] === 'info' || c.args[0] === 'machine',
+      ),
+    ).toBe(true);
+    expect(
+      calls.some((c) => c.args[0] === 'init' || c.args[0] === 'exec' || c.args[1] === 'add'),
+    ).toBe(false);
+
+    // Registry file must NOT be created in dry-run
+    const regCheck = await loadNodeRegistry({ nodesFile });
+    expect(regCheck.ok).toBe(false);
+
+    const ids = result.steps.map((s) => s.id);
+    expect(ids).toEqual([
+      'incus-vm-create',
+      'cloud-init-wait',
+      'ssh-hardening',
+      'unlock-shadow-for-pubkey',
+      'apparmor-userns-sysctl',
+      'enable-linger',
+      'toolchain-node26',
+      'hc-machine-register',
+      'register-node',
+    ]);
+
+    // ssh-hardening groups reload fallback so apt-get / config failures are never swallowed
+    const sshHardeningStep = result.steps.find((s) => s.id === 'ssh-hardening')!;
+    expect(sshHardeningStep.command).toContain(
+      '&& (systemctl reload ssh || systemctl reload sshd)',
+    );
+
+    // D-W2-3: usermod -p '*' MUST precede hc registration / SSH bootstrap
+    const unlockStep = result.steps.find((s) => s.id === 'unlock-shadow-for-pubkey')!;
+    expect(unlockStep.command).toContain("usermod -p '*' kraal");
+    expect(unlockStep.command).toContain("usermod -p '*' kraal-admin");
+    expect(ids.indexOf('unlock-shadow-for-pubkey')).toBeLessThan(
+      ids.indexOf('hc-machine-register'),
+    );
+
+    // enable-linger MUST precede hc machine add --install
+    expect(ids.indexOf('enable-linger')).toBeLessThan(ids.indexOf('hc-machine-register'));
+
+    // Node 26 LTS + pnpm + ~/.local/bin symlinks
+    const toolchainStep = result.steps.find((s) => s.id === 'toolchain-node26')!;
+    expect(toolchainStep.command).toContain('node@26');
+    expect(toolchainStep.command).toContain('pnpm');
+    expect(toolchainStep.command).toContain('~/.local/bin');
+
+    expect(result.rollbackCommands).toContain('incus delete -f kraal-vm-1');
+    expect(result.rollbackCommands).toContain('hc machine rm kraal-vm-1');
+  });
+
+  it('plans native node initialization without Incus VM / cloud-init steps (E4-06)', async () => {
+    const { runner } = createMockRunner();
+    const result = await runNodeInit({
+      node: 'native-box-1',
+      type: 'native',
+      nodesFile,
+      runner,
+    });
+
+    expect(result.ok).toBe(true);
+    expect(result.nodeType).toBe('native');
+    const ids = result.steps.map((s) => s.id);
+    expect(ids).not.toContain('incus-vm-create');
+    expect(ids).not.toContain('cloud-init-wait');
+    expect(ids).toEqual([
+      'verify-two-user-layout',
+      'unlock-shadow-for-pubkey',
+      'enable-linger',
+      'toolchain-node26',
+      'hc-machine-register',
+      'register-node',
+    ]);
+  });
+
+  it('applies node init (mocked), registers node atomically in temp nodes.json, copies 0 secrets, and emits operator auth instructions (E4-07)', async () => {
+    const { runner, calls } = createMockRunner();
+    const result = await runNodeInit({
+      node: 'kraal-vm-2',
+      type: 'incus',
+      apply: true,
+      nodesFile,
+      runner,
+    });
+
+    expect(result.ok).toBe(true);
+    expect(exitCodeForNodeInit(result)).toBe(0);
+    expect(result.steps.every((s) => s.status === 'applied')).toBe(true);
+
+    // Registry written with valid schema
+    const loaded = await loadNodeRegistry({ nodesFile });
+    expect(loaded.ok).toBe(true);
+    if (loaded.ok) {
+      expect(loaded.registry.schemaVersion).toBe('1');
+      expect(loaded.registry.nodes).toEqual([{ name: 'kraal-vm-2' }]);
+    }
+
+    // Operator auth instructions emitted
+    const instructionsText = result.operatorInstructions.join('\n');
+    expect(instructionsText).toContain('gh auth login');
+    expect(instructionsText).toContain('agy login');
+    expect(instructionsText).toContain('claude login');
+    expect(instructionsText).toContain('kraalctl node check kraal-vm-2');
+
+    // Zero secrets/tokens/keys/credentials copied in any executed command
+    const allExecutedText = calls.map((c) => `${c.command} ${c.args.join(' ')}`).join('\n');
+    expect(allExecutedText).not.toMatch(
+      /id_ed25519|id_rsa|authorized_keys.*PRIVATE|cookout\/credentials|\.env\b|ghp_|github_pat_|sk-/i,
+    );
+
+    // Zero /home/<user> paths or private IPs in JSON or human output
+    const combinedOutput = formatNodeInitJson(result) + formatNodeInitHuman(result);
+    expect(combinedOutput).not.toMatch(/\/home\/[A-Za-z0-9._-]+/);
+    expect(combinedOutput).not.toMatch(
+      /\b(?:10|172\.(?:1[6-9]|2\d|3[01])|192\.168)\.\d{1,3}\.\d{1,3}\b/,
+    );
+  });
+
+  it('rejects invalid node names with exit code 2, 0 mutations, sanitized target, and empty operatorInstructions (E4-08)', async () => {
+    const invalidNames = [
+      '',
+      'node 1',
+      'kraal@192.168.1.10',
+      'node;rm -rf /',
+      '-leading-dash',
+      'a/b',
+    ];
+    for (const badName of invalidNames) {
+      const { runner, calls } = createMockRunner();
+      const result = await runNodeInit({
+        node: badName,
+        type: 'incus',
+        apply: true,
+        nodesFile,
+        runner,
+      });
+      expect(result.ok).toBe(false);
+      expect(result.error?.code).toBe('INVALID_NODE_NAME');
+      expect(exitCodeForNodeInit(result)).toBe(2);
+      expect(result.operatorInstructions).toEqual([]);
+      expect(calls).toHaveLength(0);
+
+      const serialized = formatNodeInitJson(result) + formatNodeInitHuman(result);
+      expect(serialized).not.toContain('192.168.1.10');
+      expect(serialized).not.toContain('hc exec --on');
+    }
+  });
+
+  it('handles duplicate node idempotently without duplicating or clobbering existing metadata (E4-08)', async () => {
+    const existing = {
+      schemaVersion: '1',
+      nodes: [
+        { name: 'existing-vm', description: 'Primary dev node', tags: ['gpu', 'incus'] },
+        { name: 'other-vm' },
+      ],
+    };
+    await writeFile(nodesFile, `${JSON.stringify(existing, null, 2)}\n`, 'utf8');
+
+    const { runner } = createMockRunner({
+      'incus info existing-vm': { stdout: 'Name: existing-vm\n', stderr: '', exitCode: 0 },
+      'hc machine ls --json': {
+        stdout: JSON.stringify([{ name: 'existing-vm' }]),
+        stderr: '',
+        exitCode: 0,
+      },
+    });
+
+    const result = await runNodeInit({
+      node: 'existing-vm',
+      type: 'incus',
+      apply: true,
+      nodesFile,
+      runner,
+    });
+
+    expect(result.ok).toBe(true);
+    expect(result.steps.find((s) => s.id === 'register-node')?.status).toBe('already_satisfied');
+
+    const rawAfter = await readFile(nodesFile, 'utf8');
+    expect(JSON.parse(rawAfter)).toEqual(existing);
+  });
+
+  it('fails closed without clobbering malformed nodes.json (E4-08)', async () => {
+    const malformed = '{ not valid json';
+    await writeFile(nodesFile, malformed, 'utf8');
+
+    const { runner, calls } = createMockRunner();
+    const result = await runNodeInit({
+      node: 'fresh-vm',
+      type: 'native',
+      apply: true,
+      nodesFile,
+      runner,
+    });
+
+    expect(result.ok).toBe(false);
+    expect(result.error?.code).toBe('NODE_REGISTRY_INVALID');
+    expect(exitCodeForNodeInit(result)).toBe(1);
+    expect(calls).toHaveLength(0);
+    expect(await readFile(nodesFile, 'utf8')).toBe(malformed);
+  });
+
+  it('rolls back applied steps and scrubs private paths/IPs/tokens on --apply failure', async () => {
+    const { runner } = createMockRunner({
+      'hc machine add --name rollback-vm --install': {
+        stdout: '',
+        stderr: 'ssh failed for /home/bob/.ssh at 192.168.55.9 token github_pat_1234567890abcdef',
+        exitCode: 1,
+      },
+    });
+
+    const result = await runNodeInit({
+      node: 'rollback-vm',
+      type: 'incus',
+      apply: true,
+      nodesFile,
+      runner,
+    });
+
+    expect(result.ok).toBe(false);
+    expect(result.error?.code).toBe('APPLY_FAILED');
+    expect(result.steps.find((s) => s.id === 'hc-machine-register')?.status).toBe('failed');
+    expect(result.steps.find((s) => s.id === 'register-node')?.status).toBe('skipped');
+    expect(result.rollback?.attempted).toBe(true);
+    expect(result.rollback?.succeeded).toBe(true);
+    expect(result.rollback?.commands).toContain('incus delete -f rollback-vm');
+
+    // Registry was not created
+    const regCheck = await loadNodeRegistry({ nodesFile });
+    expect(regCheck.ok).toBe(false);
+
+    // Output is sanitized
+    const output = formatNodeInitJson(result) + formatNodeInitHuman(result);
+    expect(output).not.toContain('/home/bob');
+    expect(output).not.toContain('192.168.55.9');
+    expect(output).not.toContain('github_pat_1234567890abcdef');
+  });
+
+  it('aligns native verify-two-user-layout plan and apply commands including 99-kraal.conf check', async () => {
+    const { runner, calls } = createMockRunner();
+    const result = await runNodeInit({
+      node: 'native-box-2',
+      type: 'native',
+      apply: true,
+      nodesFile,
+      runner,
+    });
+
+    expect(result.ok).toBe(true);
+    const verifyStep = result.steps.find((s) => s.id === 'verify-two-user-layout')!;
+    expect(verifyStep.command).toContain('test -f /etc/ssh/sshd_config.d/99-kraal.conf');
+
+    const sshVerifyCall = calls.find(
+      (c) => c.command === 'ssh' && c.args[0] === 'native-box-2' && c.args[1]?.includes('id kraal'),
+    );
+    expect(sshVerifyCall).toBeDefined();
+    expect(sshVerifyCall?.args[1]).toContain('test -f /etc/ssh/sshd_config.d/99-kraal.conf');
+    expect(verifyStep.command).toBe(`ssh native-box-2 "${sshVerifyCall?.args[1]}"`);
+  });
+
+  it('rolls back a partially created Incus VM when device override or start fails inside incus-vm-create', async () => {
+    const { runner: r1, calls: c1 } = createMockRunner({
+      'incus config device override partial-vm-1 root size=40GiB size.state=80GiB': {
+        stdout: '',
+        stderr: 'Error: insufficient pool space',
+        exitCode: 1,
+      },
+    });
+    const res1 = await runNodeInit({
+      node: 'partial-vm-1',
+      type: 'incus',
+      apply: true,
+      nodesFile,
+      runner: r1,
+    });
+    expect(res1.ok).toBe(false);
+    expect(res1.steps.find((s) => s.id === 'incus-vm-create')?.status).toBe('failed');
+    expect(res1.rollback?.attempted).toBe(true);
+    expect(res1.rollback?.succeeded).toBe(true);
+    expect(res1.rollback?.commands).toEqual(['incus delete -f partial-vm-1']);
+    expect(
+      c1.some((c) => c.command === 'incus' && c.args.join(' ') === 'delete -f partial-vm-1'),
+    ).toBe(true);
+
+    const { runner: r2, calls: c2 } = createMockRunner({
+      'incus start partial-vm-2': {
+        stdout: '',
+        stderr: 'Error: KVM busy',
+        exitCode: 1,
+      },
+    });
+    const res2 = await runNodeInit({
+      node: 'partial-vm-2',
+      type: 'incus',
+      apply: true,
+      nodesFile,
+      runner: r2,
+    });
+    expect(res2.ok).toBe(false);
+    expect(res2.rollback?.attempted).toBe(true);
+    expect(res2.rollback?.succeeded).toBe(true);
+    expect(res2.rollback?.commands).toEqual(['incus delete -f partial-vm-2']);
+    expect(
+      c2.some((c) => c.command === 'incus' && c.args.join(' ') === 'delete -f partial-vm-2'),
+    ).toBe(true);
+  });
+});

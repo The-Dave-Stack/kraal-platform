@@ -1,33 +1,32 @@
 import { InvalidArgumentError, Option } from 'commander';
 import type { Command } from 'commander';
 
-import { LIFECYCLE_SCHEMA_VERSION } from '../../node/lifecycle-types.js';
 import type { NodeInitType } from '../../node/lifecycle-types.js';
+import {
+  exitCodeForNodeInit,
+  formatNodeInitHuman,
+  formatNodeInitJson,
+  runNodeInit,
+} from '../../node/node-init.js';
 import type { CliRuntime, NodeInitHandler } from '../types.js';
 import { parseNodeNameArgument } from './node-check.js';
 
-export const defaultNodeInitHandler: NodeInitHandler = async (options, { io }) => {
-  const message = 'node init is not yet implemented.';
+export const defaultNodeInitHandler: NodeInitHandler = async (options, { hc, io }) => {
+  const result = await runNodeInit({
+    node: options.node,
+    type: options.type,
+    apply: options.apply,
+    ...(options.nodesFile !== undefined ? { nodesFile: options.nodesFile } : {}),
+    hc,
+  });
   if (options.json) {
-    io.stdout(
-      `${JSON.stringify(
-        {
-          ok: false,
-          schemaVersion: LIFECYCLE_SCHEMA_VERSION,
-          command: 'node init',
-          error: {
-            code: 'NOT_IMPLEMENTED',
-            message,
-          },
-        },
-        null,
-        2,
-      )}\n`,
-    );
+    io.stdout(formatNodeInitJson(result));
+  } else if (result.ok) {
+    io.stdout(formatNodeInitHuman(result));
   } else {
-    io.stderr(`Error [NOT_IMPLEMENTED]: ${message}\n`);
+    io.stderr(formatNodeInitHuman(result));
   }
-  return 1;
+  return exitCodeForNodeInit(result);
 };
 
 function parseNodeInitType(value: string): NodeInitType {
