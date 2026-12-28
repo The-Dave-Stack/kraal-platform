@@ -1,12 +1,14 @@
 # M1 Runbook — Provisioning an Incus VM Kraal Node (v2)
 
-This runbook captures the verified steps, hardening rules, and real-world operational findings encountered while provisioning and validating the first isolated Incus VM Kraal node (`<NODE_NAME>`) during **M1**. It serves as the direct blueprint for **`kraalctl host prepare`**, **`kraalctl node init`**, and **`kraalctl node check`** in **M2** (TypeScript CLI, see [ADR 0008](decisions/0008-typescript-stack.md) and [ADR 0010](decisions/0010-branding-kraal-platform-kraalctl.md)).
+This runbook captures the verified steps, hardening rules, and real-world operational findings encountered while provisioning and validating the first isolated Incus VM Kraal node (`<NODE_NAME>`) during **M1**. These procedures are now automated in **M2** by **`kraalctl host prepare`**, **`kraalctl node init`**, **`kraalctl node check`**, and **`kraalctl node sync`** (TypeScript CLI, see [ADR 0008](decisions/0008-typescript-stack.md) and [ADR 0010](decisions/0010-branding-kraal-platform-kraalctl.md)).
 
 > All hostnames, IPs, subnets, and usernames below are placeholders. Never copy secrets or credentials across nodes ([ADR 0005](decisions/0005-no-secrets-in-node-sync.md)).
 
 ---
 
-## 1. Host Preparation (`kraalctl host prepare` blueprint)
+## 1. Host Preparation (`kraalctl host prepare`)
+
+> **Automated CLI equivalent:** Run `kraalctl host prepare` (dry-run by default) to inspect host readiness, Incus bridge/port-53 status, and `ufw` outbound RFC1918 LAN-egress deny rules with non-lockout checks and undo commands; pass `--apply` to apply changes.
 
 Run once on a Linux host with hardware virtualization (`/dev/kvm`, `vmx`/`svm`) and `sudo`.
 
@@ -55,11 +57,13 @@ sudo ufw allow in on incusbr0 to any port 67 proto udp
 sudo ufw allow in on incusbr0 to any port 53   # omit if using external DNS via DHCP
 sudo ufw route allow in on incusbr0
 ```
-> **Security TODO for `kraalctl host prepare`:** By default, `ufw route allow in on incusbr0` also permits egress to the host's LAN subnet (`RFC1918`). `kraalctl host prepare` should add an explicit deny rule for the host's LAN CIDR before the general route allow, unless the operator opts in (see [ADR 0009](decisions/0009-node-network-reachability.md)).
+> **Implemented in `kraalctl host prepare`:** By default, `ufw route allow in on incusbr0` also permits egress to the host's LAN subnet (`RFC1918`). `kraalctl host prepare` plans and (with `--apply`) inserts explicit `ufw` outbound deny rules for `RFC1918` CIDRs before the general route allow while verifying operator SSH / `herdr-core` reachability is preserved (see [ADR 0009](decisions/0009-node-network-reachability.md)).
 
 ---
 
-## 2. VM Creation & Base Provisioning (`kraalctl node init` blueprint)
+## 2. VM Creation & Base Provisioning (`kraalctl node init`)
+
+> **Automated CLI equivalent:** Run `kraalctl node init <name> [--type <incus|native>]` (dry-run by default; `--apply` to execute) to automate the two-user layout, `usermod -p '*'` unlock before SSH bootstrap, SSH hardening, AppArmor userns sysctl, `loginctl enable-linger`, runtime toolchain, and `~/.config/kraal/nodes.json` registration — with zero secrets copied. After initialization, use `kraalctl node sync <name>` (dry-run by default) to inspect drift or apply pinned updates and portable harness profiles.
 
 ### Create & start the VM (two-user least-privilege separation)
 Provision **two distinct users** in `cloud-init`:
@@ -112,17 +116,19 @@ incus exec <NODE_NAME> -- curl -fsSI --max-time 8 https://github.com </dev/null 
 ### Provision inside the VM (zero secrets copied)
 Run privileged steps (`apt`, `/etc/ssh`, `/etc/sysctl.d`, `loginctl`) as `kraal-admin` (or via `incus exec`), and user-space runtime setup as `kraal`:
 
-1. **Base packages + hardened key-only `openssh-server` + official `gh` CLI:**
-   - Install `openssh-server`, `git`, `gh`, `jq`, `curl`, `build-essential`, `ca-certificates`, `gnupg`, `unzip`.
-   - `/etc/ssh/sshd_config.d/99-kraal.conf`: `PasswordAuthentication no`, `KbdInteractiveAuthentication no`, `PermitRootLogin no`, `PubkeyAuthentication yes`.
-   - **Gotcha (`account is locked`):** `cloud-init`'s `lock_passwd: true` sets `/etc/shadow` to `!`, causing Ubuntu `sshd` (`UsePAM yes`) to reject public-key logins with `User <user> not allowed because account is locked`. Set the shadow password field to `*` (not `!`) for both users:
+1. **Unlock shadow entries for public-key SSH *before* SSH bootstrap (`usermod -p '*'`):**
+   - **Gotcha (`account is locked`):** `cloud-init`'s `lock_passwd: true` sets `/etc/shadow` to `!`, causing Ubuntu `sshd` (`UsePAM yes`) to reject public-key logins with `User <user> not allowed because account is locked`. Run this **before** attempting any SSH login or `hc machine add --via`:
      ```bash
      sudo usermod -p '*' kraal
      sudo usermod -p '*' kraal-admin
      ```
      *(Password auth remains impossible; public-key auth succeeds.)*
 
-2. **AppArmor unprivileged userns sysctl:**
+2. **Base packages + hardened key-only `openssh-server` + official `gh` CLI:**
+   - Install `openssh-server`, `git`, `gh`, `jq`, `curl`, `build-essential`, `ca-certificates`, `gnupg`, `unzip`.
+   - `/etc/ssh/sshd_config.d/99-kraal.conf`: `PasswordAuthentication no`, `KbdInteractiveAuthentication no`, `PermitRootLogin no`, `PubkeyAuthentication yes`.
+
+3. **AppArmor unprivileged userns sysctl:**
    Persist `kernel.apparmor_restrict_unprivileged_userns = 1` in `/etc/sysctl.d/` and apply immediately:
    ```bash
    echo 'kernel.apparmor_restrict_unprivileged_userns = 1' | sudo tee /etc/sysctl.d/99-kraal-userns.conf
@@ -130,20 +136,20 @@ Run privileged steps (`apt`, `/etc/ssh`, `/etc/sysctl.d`, `loginctl`) as `kraal-
    ```
    - **Why:** When this sysctl is `0`, the Antigravity harness (`agy`) activates its user-namespace sandbox and cannot reach the local `hc` socket. Setting it to `1` keeps `hc` reachable inside the VM while relying on the VM boundary itself for isolation.
 
-3. **Enable systemd user lingering *before* first `hc` startup:**
+4. **Enable systemd user lingering *before* first `hc` startup:**
    ```bash
    sudo loginctl enable-linger kraal
    ```
-   - **Ordering gotcha:** `loginctl enable-linger kraal` **must** run *before* `hc` starts for the first time on the node (i.e., before `hc machine add --install`). Without linger active beforehand, `hc` binds its Unix socket under `~/.local/state/...` instead of `/run/user/1000/...`, causing `hc` commands inside node terminals to fail.
-   - **Recovery:** If `hc` already started before linger was enabled, `hc server restart` does **not** fix the socket path. Run `hc server stop` on the node and let the next `hc` connection restart the daemon cleanly under `/run/user/1000/...`.
+   - **Ordering gotcha:** `loginctl enable-linger kraal` **must** run *before* `hc` starts for the first time on the node (i.e., before `hc machine add --install`). Without linger active beforehand, `hc` binds its Unix socket under `~/.local/state/...` instead of `/run/user/$(id -u)/...`, causing `hc` commands inside node terminals to fail.
+   - **Recovery:** If `hc` already started before linger was enabled, `hc server restart` does **not** fix the socket path. Run `hc server stop` on the node and let the next `hc` connection restart the daemon cleanly under `/run/user/$(id -u)/...`.
 
-4. **Live group removal on an existing VM:**
-   If you remove a group (such as `sudo` or `docker`) from `kraal` on an already-running VM (e.g., `sudo gpasswd -d kraal sudo`), lingering processes under `user@1000` retain the old supplementary groups until the user manager is restarted:
+5. **Live group removal on an existing VM:**
+   If you remove a group (such as `sudo` or `docker`) from `kraal` on an already-running VM (e.g., `sudo gpasswd -d kraal sudo`), lingering processes under `user@$(id -u kraal)` retain the old supplementary groups until the user manager is restarted:
    ```bash
-   sudo systemctl restart user@1000
+   sudo systemctl restart "user@$(id -u kraal)"
    ```
 
-5. **Runtime toolchain (`node@26` LTS) & local parity (as `kraal`):**
+6. **Runtime toolchain (`node@26` LTS) & local parity (as `kraal`):**
    - Install `mise`, `node@26` (LTS), and `pnpm@latest`, then **symlink shims into `~/.local/bin/`**:
      - **Gotcha (non-interactive `PATH`):** `hc exec` includes `~/.local/bin` but NOT `~/.local/share/mise/shims`. Symlinking `node`, `npm`, `npx`, `pnpm`, `pnpx`, and `corepack` into `~/.local/bin/` guarantees non-interactive agents find them.
    - Install harness(es), e.g. Antigravity CLI (`agy`):
@@ -160,7 +166,7 @@ Run privileged steps (`apt`, `/etc/ssh`, `/etc/sysctl.d`, `loginctl`) as `kraal-
 
 Per [ADR 0009](decisions/0009-node-network-reachability.md), nodes behind the host's internal NAT bridge (`incusbr0`) are reached using SSH `ProxyCommand` (`-W %h:%p`) through the host rather than `incus exec` (avoids running as `root` and avoids shell-quoting fragility in `hc machine add --via`) or an L2 LAN bridge. Optional direct Tailscale or opted-in L2 LAN modes follow the same SSH transport contract.
 
-Ensure `loginctl enable-linger kraal` (§2.3) has already been run on the VM before registering it with `hc`:
+Ensure `usermod -p '*'` (§2.1) and `loginctl enable-linger kraal` (§2.4) have already been run on the VM before registering it with `hc`:
 
 ```bash
 KEY="<PATH_TO_DEDICATED_KRAAL_SSH_KEY>"
@@ -180,7 +186,7 @@ hc machine add --name <NODE_NAME> --install --via "$VIA"
 
 ## 4. Verification Criteria (`kraalctl node check`)
 
-A node is **not ready** just because `hc machine ls` says `connected`. `kraalctl node check <node>` (read-only over `hc`; short alias `krl node check <node>`) runs all **7 checks** below, distinguishing **Ubuntu/Incus-VM** rules from **generalized native Linux** hosts:
+A node is **not ready** just because `hc machine ls` says `connected`. `kraalctl node check <node>` (read-only over `hc`; short alias `krl node check <node>`) runs all **8 checks** below, distinguishing **Ubuntu/Incus-VM** rules from **generalized native Linux** hosts:
 
 1. **Transport & persistence (`transport`):** `hc machine ls` reports `connected` **and** `keeps_running_after_logout: true` (directly reported by `hc machine ls` — no extra `loginctl` call needed).
 2. **Internal `hc` reachability (`hc-internal`):**
@@ -203,6 +209,9 @@ A node is **not ready** just because `hc machine ls` says `connected`. `kraalctl
 7. **Operator auth readiness (`operator-auth`, informational only):**
    - Reports `gh auth status` — classifying fine-grained PAT (`github_pat_`) vs. broad OAuth tokens without leaking secrets or raw token strings — and **never** fails the node check.
    - Probes installed harnesses (`agy`, `claude`, `codex`) into a 3-state status: `authenticated`, `unauthenticated`, or `unknown`.
+8. **Agent telemetry collector (`telemetry-collector`):**
+   - Checks Claude Code and `agy` settings for an active `statusLine` hook pointing to an executable `kraal-telemetry-statusline` script (installed via `scripts/telemetry/install.sh` or `kraalctl node sync`).
+   - Emits `pass` (`TELEMETRY_CONFIGURED`) when at least one harness has an active executable collector, and `warn` (`TELEMETRY_NOT_CONFIGURED`) otherwise.
 
 > **Pending verification — full VM reboot persistence:** Full VM reboot persistence (running `incus restart <NODE_NAME>` and confirming automatic `hc` reconnection, `user@1000` linger, `/etc/sysctl.d/99-kraal-userns.conf` reload, and `/run/user/1000/...` socket binding) is **still to be verified**.
 

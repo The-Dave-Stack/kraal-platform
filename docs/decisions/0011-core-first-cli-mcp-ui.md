@@ -51,3 +51,13 @@ Expose explicit ESM entrypoints in `package.json` separating core surfaces from 
 - Architectural drift is caught in CI immediately by `eslint-plugin-boundaries` and the boundary contract test.
 - Wave-level and cross-surface consumers share stable, additive JSON and TypeScript contracts (`reasonCode`, typed values, `AbortSignal` timeouts) while preserving backwards compatibility with existing `kraalctl node check --json` consumers.
 - Security posture stays aligned with the threat model: read-only MCP exposure first, isolated web admin privileges, and backup/restore gating before shared Postgres adoption.
+
+---
+
+## Addendum (`M2-E4`, 2026-12-28): Zero-Barrel Hygiene & `bin`-Only `kraalctl` Packaging
+
+In `M2-E4`, section **2 (`Separate package.json exports`)** above was superseded to eliminate barrel-file indirection and publish `kraalctl` cleanly as a `bin`-only CLI package:
+
+- **Zero barrel files:** All `src/**/index.ts` files and pure re-export modules (`export ... from`) were removed. Imports always target defining modules directly. Mechanically enforced via ESLint (`no-restricted-syntax`, disallowing `src/**/index.ts`, and blocking bare `'kraalctl'` / `'kraal-platform'` self-references) and documented in `AGENTS.md`.
+- **`bin`-only npm package (MIT):** `package.json` publishes under the package name **`kraalctl`** (`"license": "MIT"`) with `"bin": { "kraalctl": "./dist/bin/kraalctl.js", "krl": "./dist/bin/kraalctl.js" }` and `"files": ["dist", "scripts/telemetry"]`, and intentionally omits library barrel `"exports"`, `"main"`, and `"types"`.
+- **Core-first isolation unchanged and extended:** Section **1** remains strictly enforced across `src/hc/`, `src/node/`, and `src/telemetry/` via `eslint-plugin-boundaries` and `tests/boundaries.test.ts`; `kraalctl mcp` remains strictly read-only (`kraal_node_status`, `kraal_node_check`, `kraal_agent_status`) with zero mutating lifecycle tools.
