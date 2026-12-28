@@ -362,10 +362,30 @@ export function mergeClaudeSettings(
   if (clean.permissions !== undefined) {
     const existingPerms = merged['permissions'];
     if (isPlainObject(existingPerms)) {
-      merged['permissions'] = {
-        ...existingPerms,
-        ...cloneJsonValue(clean.permissions),
-      };
+      const nextPerms: Record<string, unknown> = { ...existingPerms };
+      for (const [permKey, permVal] of Object.entries(clean.permissions)) {
+        if (
+          (permKey === 'allow' || permKey === 'deny' || permKey === 'ask') &&
+          Array.isArray(permVal)
+        ) {
+          const existingList = Array.isArray(existingPerms[permKey])
+            ? [...(existingPerms[permKey] as unknown[])]
+            : [];
+          const seen = new Set(
+            existingList.filter((item): item is string => typeof item === 'string'),
+          );
+          for (const entry of permVal) {
+            if (typeof entry === 'string' && !seen.has(entry)) {
+              existingList.push(entry);
+              seen.add(entry);
+            }
+          }
+          nextPerms[permKey] = existingList;
+        } else {
+          nextPerms[permKey] = cloneJsonValue(permVal);
+        }
+      }
+      merged['permissions'] = nextPerms;
     } else {
       merged['permissions'] = cloneJsonValue(clean.permissions);
     }
@@ -454,4 +474,177 @@ export function mergePortableHarnessProfiles(
     strippedKeys: [...topStripped, ...claude.strippedKeys, ...agy.strippedKeys],
     changed: claude.changed || agy.changed,
   };
+}
+
+function readAutoModeBoolean(settings: Record<string, unknown> | undefined): boolean | undefined {
+  if (!settings) {
+    return undefined;
+  }
+  const value = settings['autoMode'];
+  if (typeof value === 'boolean') {
+    return value;
+  }
+  if (isPlainObject(value) && typeof value['enabled'] === 'boolean') {
+    return value['enabled'];
+  }
+  return undefined;
+}
+
+export interface ObservedHarnessSettings {
+  claude?: Record<string, unknown>;
+  agy?: Record<string, unknown>;
+}
+
+/**
+ * Compares ONLY the managed keys of `targetProfile` against the node's observed
+ * Claude Code / agy settings.
+ * - `claude.disableClaudeAiConnectors` must explicitly equal the target boolean (missing => false).
+ * - `autoMode` is checked only when specified in `targetProfile`.
+ * - Each managed `permissions` array entry (`allow`/`deny`/`ask`) must be present in the
+ *   node's corresponding array without penalizing extra node-local permission entries.
+ */
+export function isPortableProfileSatisfied(
+  observed: ObservedHarnessSettings,
+  targetProfile: PortableHarnessProfile,
+): boolean {
+  if (targetProfile.claude !== undefined) {
+    const curClaude = observed.claude;
+    if (!isPlainObject(curClaude)) {
+      return false;
+    }
+
+    if (targetProfile.claude.disableClaudeAiConnectors !== undefined) {
+      if (
+        typeof curClaude['disableClaudeAiConnectors'] !== 'boolean' ||
+        curClaude['disableClaudeAiConnectors'] !== targetProfile.claude.disableClaudeAiConnectors
+      ) {
+        return false;
+      }
+    }
+
+    if (targetProfile.claude.autoMode !== undefined) {
+      if (readAutoModeBoolean(curClaude) !== targetProfile.claude.autoMode) {
+        return false;
+      }
+    }
+
+    if (targetProfile.claude.permissions !== undefined) {
+      const curPerms = curClaude['permissions'];
+      if (!isPlainObject(curPerms)) {
+        return false;
+      }
+      for (const [key, targetVal] of Object.entries(targetProfile.claude.permissions)) {
+        if (key === 'defaultMode') {
+          if (curPerms['defaultMode'] !== targetVal) {
+            return false;
+          }
+          continue;
+        }
+        if ((key === 'allow' || key === 'deny' || key === 'ask') && Array.isArray(targetVal)) {
+          const curList = curPerms[key];
+          if (!Array.isArray(curList)) {
+            return false;
+          }
+          const curSet = new Set(
+            curList.filter((item): item is string => typeof item === 'string'),
+          );
+          for (const requiredEntry of targetVal) {
+            if (typeof requiredEntry === 'string' && !curSet.has(requiredEntry)) {
+              return false;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if (targetProfile.agy !== undefined) {
+    const curAgy = observed.agy;
+    if (targetProfile.agy.autoMode !== undefined) {
+      if (!isPlainObject(curAgy)) {
+        return false;
+      }
+      if (readAutoModeBoolean(curAgy) !== targetProfile.agy.autoMode) {
+        return false;
+      }
+    }
+  }
+
+  return true;
+}
+
+/**
+ * Computes a deterministic profile version hash for the observed node settings
+ * scoped strictly to the keys managed by `targetProfile`.
+ * Returns `computePortableProfileVersion(targetProfile)` when all managed keys match.
+ */
+export function computeObservedManagedProfileVersion(
+  observed: ObservedHarnessSettings,
+  targetProfile: PortableHarnessProfile,
+): string {
+  const targetVersion = computePortableProfileVersion(targetProfile);
+  if (isPortableProfileSatisfied(observed, targetProfile)) {
+    return targetVersion;
+  }
+
+  const projected: Record<string, unknown> = {};
+  if (targetProfile.claude !== undefined) {
+    const curClaude = isPlainObject(observed.claude) ? observed.claude : null;
+    const claudeProj: Record<string, unknown> = {};
+    if (targetProfile.claude.disableClaudeAiConnectors !== undefined) {
+      claudeProj['disableClaudeAiConnectors'] =
+        curClaude !== null && typeof curClaude['disableClaudeAiConnectors'] === 'boolean'
+          ? curClaude['disableClaudeAiConnectors']
+          : '__missing__';
+    }
+    if (targetProfile.claude.autoMode !== undefined) {
+      const curAuto = curClaude !== null ? readAutoModeBoolean(curClaude) : undefined;
+      claudeProj['autoMode'] = curAuto !== undefined ? curAuto : '__missing__';
+    }
+    if (targetProfile.claude.permissions !== undefined) {
+      const curPerms =
+        curClaude !== null && isPlainObject(curClaude['permissions'])
+          ? (curClaude['permissions'] as Record<string, unknown>)
+          : null;
+      const permsProj: Record<string, unknown> = {};
+      for (const [key, targetVal] of Object.entries(targetProfile.claude.permissions)) {
+        if (key === 'defaultMode') {
+          permsProj['defaultMode'] =
+            curPerms !== null && typeof curPerms['defaultMode'] === 'string'
+              ? curPerms['defaultMode']
+              : '__missing__';
+        } else if (
+          (key === 'allow' || key === 'deny' || key === 'ask') &&
+          Array.isArray(targetVal)
+        ) {
+          const curList =
+            curPerms !== null && Array.isArray(curPerms[key])
+              ? new Set(
+                  (curPerms[key] as unknown[]).filter(
+                    (item): item is string => typeof item === 'string',
+                  ),
+                )
+              : null;
+          permsProj[key] =
+            curList !== null
+              ? targetVal.filter(
+                  (entry): entry is string => typeof entry === 'string' && curList.has(entry),
+                )
+              : '__missing__';
+        }
+      }
+      claudeProj['permissions'] = permsProj;
+    }
+    projected['claude'] = claudeProj;
+  }
+
+  if (targetProfile.agy !== undefined && targetProfile.agy.autoMode !== undefined) {
+    const curAgy = isPlainObject(observed.agy) ? observed.agy : null;
+    const curAuto = curAgy !== null ? readAutoModeBoolean(curAgy) : undefined;
+    projected['agy'] = { autoMode: curAuto !== undefined ? curAuto : '__missing__' };
+  }
+
+  const canonical = JSON.stringify(canonicalizeForHash(projected));
+  const digest = createHash('sha256').update(`observed:${canonical}`).digest('hex').slice(0, 12);
+  return `profile-${digest}`;
 }

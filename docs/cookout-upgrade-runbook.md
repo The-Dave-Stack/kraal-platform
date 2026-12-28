@@ -111,7 +111,34 @@ Follow [Cookout Fork Strategy](cookout-fork-strategy.md) §3 to sync the sibling
 
 ### 4.2 Upgrade CLI, Runners & Skills Across Kraal Nodes
 
-Use `kraalctl node sync` to inspect drift and roll out pinned versions across declared Kraal VM nodes (`~/.config/kraal/nodes.json`), defaulting to `cookout` / `cookout-runner.service` (configurable per node without hardcoding personal wrapper names):
+Use `kraalctl node sync` to inspect drift and roll out pinned versions across declared Kraal VM nodes (`~/.config/kraal/nodes.json`). Per-node Cookout management is configured explicitly in `~/.config/kraal/nodes.json`:
+
+- **`"cookoutMode": "npm"` (default):** `kraalctl node sync --apply` installs the pinned npm package version via `npm install -g <cookoutPackage>@<pinnedVersion>` (default `@ai-hero/cookout`) and restarts `cookoutService` (default `cookout-runner.service`). Never invoke `cookout upgrade --version` (that subcommand does not exist; upstream `cookout update` updates to latest without a version pin). If the node already runs a newer semver release than the pinned floor, `node sync` reports `upToDate` and never downgrades.
+- **`"cookoutMode": "external"`:** Use this for nodes whose Cookout binary and service are managed outside npm (e.g., a fork build or custom wrapper). `kraalctl node sync` reports the installed Cookout version read-only (`externally managed`) and executes **zero** Cookout install commands and **zero** `cookoutService` restarts on `--apply`.
+- **`"epicStore"`:** Set `"epicStore": "<path>"` when a node's `parallel-work` store lives outside `~/.local/share/parallel-work-store`, or `"epicStore": "none"` for fresh/disposable storeless VMs. Missing or unreadable stores fail closed.
+
+Example `~/.config/kraal/nodes.json` entry:
+
+```json
+{
+  "schemaVersion": "1",
+  "nodes": [
+    {
+      "name": "kraal-vm-1",
+      "cookoutMode": "npm",
+      "cookoutBin": "cookout",
+      "cookoutService": "cookout-runner.service",
+      "cookoutPackage": "@ai-hero/cookout",
+      "epicStore": "~/Development/parallel-work-store"
+    },
+    {
+      "name": "kraal-vm-disposable",
+      "cookoutMode": "external",
+      "epicStore": "none"
+    }
+  ]
+}
+```
 
 ```bash
 # 1. Inspect drift across all declared nodes (dry-run by default, updatePolicy=notify)
@@ -122,13 +149,17 @@ kraalctl node sync --all --json
 kraalctl node sync <NODE_NAME> --apply
 ```
 
-For manual or single-node runner restarts (e.g., on the primary workstation):
+For manual or single-node CLI upgrades and runner restarts:
 
 ```bash
-# Atomic binary swap + service restart (using generic cookout-runner.service or per-node override)
+# Pinned npm install (use instead of unpinned `cookout update` when rolling out a specific release)
+npm install -g "@ai-hero/cookout@${TARGET_VERSION}"
+
+# Service restart (using generic cookout-runner.service or per-node override)
 COOKOUT_SERVICE="${COOKOUT_SERVICE:-cookout-runner.service}"
-sudo systemctl restart "$COOKOUT_SERVICE"
-systemctl is-active "$COOKOUT_SERVICE"
+systemctl --user daemon-reload
+systemctl --user restart "$COOKOUT_SERVICE"
+systemctl --user is-active "$COOKOUT_SERVICE"
 ```
 
 ---
@@ -175,4 +206,4 @@ If post-upgrade verification fails (health check failure, migration error, asset
    curl -fsS http://127.0.0.1:<BOARD_PORT>/v1/health
    cookout asset-store check
    ```
-5. **Node-side rollback:** If a node upgrade triggered by `kraalctl node sync --apply` fails post-sync verification, `kraalctl` automatically rolls back configs, units, plugins, `kraalctl`, and the Cookout CLI binary and reports any partial-rollback remediation steps.
+5. **Node-side rollback:** If a node upgrade triggered by `kraalctl node sync --apply` fails apply or post-sync version verification (including on a forward timeout), `kraalctl` runs rollback under an independent timeout budget, restores configs, units, plugins, `kraalctl`, and npm-managed Cookout (`npm install -g <cookoutPackage>@<preSyncVersion>` before restarting `cookoutService`), re-probes actual post-rollback versions to verify restoration, and reports any partial-rollback remediation steps. Nodes with `"cookoutMode": "external"` are never mutated or restarted by `node sync`.
