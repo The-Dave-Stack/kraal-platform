@@ -1,7 +1,9 @@
-import { spawnSync } from 'node:child_process';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { existsSync, statSync } from 'node:fs';
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
@@ -1279,5 +1281,105 @@ describe('node init & host prepare remediation contracts', () => {
       expect(res.warnings ?? []).toEqual([]);
       expect(res.steps.every((s) => s.status === 'already_satisfied')).toBe(true);
     });
+  });
+
+  describe('7. Compiled CLI VM-agent retry delay event-loop regression', () => {
+    it('keeps the compiled CLI process alive across VM-agent retry delays instead of exiting 13', async () => {
+      const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+      const binPath = resolve(repoRoot, 'dist/bin/kraalctl.js');
+      const nodeInitSrc = resolve(repoRoot, 'src/node/node-init.ts');
+
+      if (!existsSync(binPath) || statSync(binPath).mtimeMs < statSync(nodeInitSrc).mtimeMs) {
+        execFileSync('pnpm', ['build'], { cwd: repoRoot, stdio: 'pipe' });
+      }
+
+      const fakeBinDir = join(tempDir, 'bin');
+      const fakeHome = join(tempDir, 'home');
+      const fakeConfig = join(tempDir, 'config');
+      const attemptsFile = join(tempDir, 'agent-attempts.txt');
+      await mkdir(fakeBinDir, { recursive: true });
+      await mkdir(fakeHome, { recursive: true });
+      await mkdir(fakeConfig, { recursive: true });
+
+      const incusStubPath = join(fakeBinDir, 'incus');
+      const incusStub = `#!/usr/bin/env sh
+set -eu
+if [ "$1" = "info" ]; then
+  echo "Error: Instance not found" >&2
+  exit 1
+fi
+if [ "$1" = "list" ]; then
+  printf '%s\n' '[{"name":"vm-cli-retry","state":{"network":{"eth0":{"addresses":[{"family":"inet","address":"192.0.2.88","scope":"global"}]}}}}]'
+  exit 0
+fi
+if [ "$1" = "exec" ] && [ "\${4:-}" = "true" ]; then
+  count=0
+  if [ -f "$KRAAL_TEST_ATTEMPTS_FILE" ]; then
+    count="$(cat "$KRAAL_TEST_ATTEMPTS_FILE")"
+  fi
+  count=$((count + 1))
+  printf '%s\n' "$count" > "$KRAAL_TEST_ATTEMPTS_FILE"
+  if [ "$count" -lt 3 ]; then
+    echo "Error: VM agent isnt currently running" >&2
+    exit 1
+  fi
+  exit 0
+fi
+exit 0
+`;
+      await writeFile(incusStubPath, incusStub, 'utf8');
+      await chmod(incusStubPath, 0o755);
+
+      const hcStubPath = join(fakeBinDir, 'hc');
+      const hcStub = `#!/usr/bin/env sh
+set -eu
+if [ "\${1:-}" = "machine" ] && [ "\${2:-}" = "ls" ]; then
+  printf '[]\n'
+  exit 0
+fi
+exit 0
+`;
+      await writeFile(hcStubPath, hcStub, 'utf8');
+      await chmod(hcStubPath, 0o755);
+
+      const proc = spawnSync(
+        process.execPath,
+        [
+          binPath,
+          'node',
+          'init',
+          'vm-cli-retry',
+          '--type',
+          'incus',
+          '--apply',
+          '--ssh-pubkey',
+          pubkeyFile,
+          '--json',
+        ],
+        {
+          cwd: repoRoot,
+          encoding: 'utf8',
+          timeout: 20_000,
+          env: {
+            ...process.env,
+            HOME: fakeHome,
+            XDG_CONFIG_HOME: fakeConfig,
+            PATH: `${fakeBinDir}:${process.env['PATH'] ?? ''}`,
+            KRAAL_TEST_ATTEMPTS_FILE: attemptsFile,
+          },
+        },
+      );
+
+      expect(proc.error).toBeUndefined();
+      expect(proc.status).toBe(0);
+
+      const attempts = Number((await readFile(attemptsFile, 'utf8')).trim());
+      expect(attempts).toBe(3);
+
+      const parsed = JSON.parse(proc.stdout) as { ok?: boolean; target?: string; mode?: string };
+      expect(parsed.ok).toBe(true);
+      expect(parsed.target).toBe('vm-cli-retry');
+      expect(parsed.mode).toBe('apply');
+    }, 25_000);
   });
 });
