@@ -60,6 +60,9 @@ export interface NodeInitOptions {
   apply: boolean;
   json: boolean;
   nodesFile?: string;
+  target?: string;
+  via?: string;
+  sshPubkey?: string;
 }
 
 export type UpdatePolicy = 'notify';
