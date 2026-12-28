@@ -19,11 +19,13 @@ import { Client } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 
-import type { AgentsStatusReport, McpAgentsStatusReport } from '../src/telemetry/index.js';
+import type { AgentsStatusReport, McpAgentsStatusReport } from '../src/telemetry/agents-types.js';
 
 interface PackageJson {
   bin: Record<string, string>;
-  exports: Record<string, { types: string; default: string }>;
+  main?: unknown;
+  types?: unknown;
+  exports?: unknown;
 }
 
 interface FakeHcTerminal {
@@ -491,34 +493,25 @@ describe('QA Wave 3 M2-E3 cross-lane seams (l020 collector -> l040 MCP stdio & l
     });
   });
 
-  describe('Seam 2: Package exports & README l050 contract verification', () => {
-    it('resolves all 6 package.json exports cleanly to built dist files and exposes M2-E3 runtime symbols', async () => {
-      const expectedExports = ['.', './hc', './node', './telemetry', './cli', './mcp'] as const;
-      expect(Object.keys(pkg.exports).sort()).toEqual([...expectedExports].sort());
+  describe('Seam 2: Package bin-only contract & README l050 contract verification', () => {
+    it('declares bin-only package.json without library exports and exposes M2-E3 runtime symbols from compiled dist modules', async () => {
+      expect(pkg.exports).toBeUndefined();
+      expect(pkg.main).toBeUndefined();
+      expect(pkg.types).toBeUndefined();
+      expect(pkg.bin['kraalctl']).toBe('./dist/bin/kraalctl.js');
+      expect(pkg.bin['krl']).toBe('./dist/bin/kraalctl.js');
+      expect(existsSync(resolve(repoRoot, pkg.bin['kraalctl']!))).toBe(true);
 
-      for (const subpath of expectedExports) {
-        const entry = pkg.exports[subpath];
-        expect(entry, `Missing package.json export "${subpath}"`).toBeDefined();
-        expect(entry!.default.startsWith('./dist/')).toBe(true);
-        expect(entry!.types.startsWith('./dist/')).toBe(true);
-        expect(existsSync(resolve(repoRoot, entry!.default))).toBe(true);
-        expect(existsSync(resolve(repoRoot, entry!.types))).toBe(true);
-      }
-
-      const rootMod = (await import(
-        pathToFileURL(resolve(repoRoot, pkg.exports['.']!.default)).href
-      )) as typeof import('../src/index.js');
-      const telemetryMod = (await import(
-        pathToFileURL(resolve(repoRoot, pkg.exports['./telemetry']!.default)).href
-      )) as typeof import('../src/telemetry/index.js');
+      const agentsMod = (await import(
+        pathToFileURL(resolve(repoRoot, 'dist/telemetry/sources/agents.js')).href
+      )) as typeof import('../src/telemetry/sources/agents.js');
       const mcpMod = (await import(
-        pathToFileURL(resolve(repoRoot, pkg.exports['./mcp']!.default)).href
-      )) as typeof import('../src/mcp/index.js');
+        pathToFileURL(resolve(repoRoot, 'dist/mcp/server.js')).href
+      )) as typeof import('../src/mcp/server.js');
 
-      expect(typeof telemetryMod.getAgentsStatus).toBe('function');
-      expect(typeof telemetryMod.stripSensitiveAgentFieldsForMcp).toBe('function');
-      expect(typeof rootMod.getAgentsStatus).toBe('function');
-      expect(typeof rootMod.createKraalMcpServer).toBe('function');
+      expect(typeof agentsMod.getAgentsStatus).toBe('function');
+      expect(typeof agentsMod.stripSensitiveAgentFieldsForMcp).toBe('function');
+      expect(typeof mcpMod.createKraalMcpServer).toBe('function');
       expect(mcpMod.MCP_TOOL_NAMES.AGENT_STATUS).toBe('kraal_agent_status');
       expect(mcpMod.agentStatusInputSchema).toBeDefined();
     });

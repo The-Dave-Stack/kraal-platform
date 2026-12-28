@@ -7,16 +7,15 @@ import { describe, expect, it, vi } from 'vitest';
 
 import { createHcRunner } from '../src/hc/runner.js';
 import type { HcExecOptions, HcExecResult, HcRunner } from '../src/hc/runner.js';
+import { NODE_STATUS_REASON_CODES } from '../src/node/reason-codes.js';
+import type { NodeRegistry } from '../src/node/registry.js';
+import { getNodesStatus } from '../src/node/status.js';
 import {
-  NODE_STATUS_ERROR_CODES,
-  NODE_STATUS_REASON_CODES,
-  NODE_STATUS_SCHEMA_VERSION,
   exitCodeForNodesStatus,
   formatNodesStatusJson,
   formatNodesStatusTable,
-  getNodesStatus,
-} from '../src/node/index.js';
-import type { NodeRegistry } from '../src/node/index.js';
+} from '../src/node/status-format.js';
+import { NODE_STATUS_ERROR_CODES, NODE_STATUS_SCHEMA_VERSION } from '../src/node/status-types.js';
 
 function makeRegistry(names: string[]): NodeRegistry {
   return {

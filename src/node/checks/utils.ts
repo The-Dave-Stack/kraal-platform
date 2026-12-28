@@ -1,7 +1,8 @@
 import { detectHcError } from '../../hc/protocol.js';
 import type { HcExecResult } from '../../hc/runner.js';
-import type { CheckReasonCode, CheckResult, CheckValue } from '../check-types.js';
+import type { CheckResult, CheckValue } from '../check-types.js';
 import { CHECK_REASON_CODES } from '../reason-codes.js';
+import type { CheckReasonCode } from '../reason-codes.js';
 import { sanitizeToken } from '../sanitize.js';
 
 export interface BuildResultOptions {

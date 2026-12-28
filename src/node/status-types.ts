@@ -1,9 +1,6 @@
 import type { KnownNodeStatusReasonCode } from './reason-codes.js';
 import type { NodeRegistry } from './registry.js';
 
-export { NODE_STATUS_REASON_CODES } from './reason-codes.js';
-export type { KnownNodeStatusReasonCode, NodeStatusReasonCode } from './reason-codes.js';
-
 export const NODE_STATUS_SCHEMA_VERSION = '1' as const;
 
 export const DEFAULT_PER_NODE_TIMEOUT_MS = 5_000;

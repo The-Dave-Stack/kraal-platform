@@ -19,13 +19,19 @@ import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import { InMemoryTransport } from '@modelcontextprotocol/server';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
-import type { NodeCheckReport, NodesStatusError, NodesStatusReport } from '../src/node/index.js';
+import type { NodeCheckReport } from '../src/node/check-types.js';
+import type { NodesStatusError, NodesStatusReport } from '../src/node/status-types.js';
 
 interface PackageJson {
   name: string;
   version: string;
+  license?: string;
+  repository?: { type: string; url: string };
   bin: Record<string, string>;
-  exports: Record<string, { types: string; default: string }>;
+  files?: string[];
+  main?: unknown;
+  types?: unknown;
+  exports?: unknown;
 }
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -419,39 +425,41 @@ describe('M2-E2 Wave 3 cross-lane seams (MCP stdio E2E, 5 package exports, Docs 
     );
   });
 
-  describe('2. Package exports seam (., ./hc, ./node, ./telemetry, ./cli, ./mcp compiled dist modules)', () => {
-    it('declares all 6 exports with existing dist files and interoperates createKraalMcpServer with createHcRunner', async () => {
-      const expectedExports = ['.', './hc', './node', './telemetry', './cli', './mcp'] as const;
-      expect(Object.keys(pkg.exports).sort()).toEqual([...expectedExports].sort());
+  describe('2. Package bin-only contract & compiled dist modules seam', () => {
+    it('declares bin-only package contract (kraalctl / MIT / no library exports) and interoperates compiled dist modules', async () => {
+      expect(pkg.name).toBe('kraalctl');
+      expect(pkg.license).toBe('MIT');
+      expect(pkg.repository?.url).toBe('git+https://github.com/The-Dave-Stack/kraal-platform.git');
+      expect(pkg.exports).toBeUndefined();
+      expect(pkg.main).toBeUndefined();
+      expect(pkg.types).toBeUndefined();
+      expect(pkg.bin).toEqual({
+        kraalctl: './dist/bin/kraalctl.js',
+        krl: './dist/bin/kraalctl.js',
+      });
+      expect(existsSync(resolve(repoRoot, pkg.bin['kraalctl']!))).toBe(true);
+      expect(pkg.files).toEqual(['dist', 'scripts/telemetry']);
 
-      for (const subpath of expectedExports) {
-        const entry = pkg.exports[subpath];
-        expect(entry, `Missing export "${subpath}"`).toBeDefined();
-        expect(existsSync(resolve(repoRoot, entry!.default))).toBe(true);
-        expect(existsSync(resolve(repoRoot, entry!.types))).toBe(true);
-      }
-
-      const rootMod = (await import(
-        pathToFileURL(resolve(repoRoot, pkg.exports['.']!.default)).href
-      )) as typeof import('../src/index.js');
       const hcMod = (await import(
-        pathToFileURL(resolve(repoRoot, pkg.exports['./hc']!.default)).href
-      )) as typeof import('../src/hc/index.js');
-      const nodeMod = (await import(
-        pathToFileURL(resolve(repoRoot, pkg.exports['./node']!.default)).href
-      )) as typeof import('../src/node/index.js');
+        pathToFileURL(resolve(repoRoot, 'dist/hc/runner.js')).href
+      )) as typeof import('../src/hc/runner.js');
+      const nodeStatusMod = (await import(
+        pathToFileURL(resolve(repoRoot, 'dist/node/status.js')).href
+      )) as typeof import('../src/node/status.js');
+      const nodeChecksMod = (await import(
+        pathToFileURL(resolve(repoRoot, 'dist/node/checks.js')).href
+      )) as typeof import('../src/node/checks.js');
       const cliMod = (await import(
-        pathToFileURL(resolve(repoRoot, pkg.exports['./cli']!.default)).href
+        pathToFileURL(resolve(repoRoot, 'dist/cli/run.js')).href
       )) as typeof import('../src/cli/run.js');
       const mcpMod = (await import(
-        pathToFileURL(resolve(repoRoot, pkg.exports['./mcp']!.default)).href
-      )) as typeof import('../src/mcp/index.js');
+        pathToFileURL(resolve(repoRoot, 'dist/mcp/server.js')).href
+      )) as typeof import('../src/mcp/server.js');
 
-      expect(typeof rootMod.createKraalMcpServer).toBe('function');
-      expect(typeof rootMod.createHcRunner).toBe('function');
-      expect(typeof rootMod.assertValidNodeName).toBe('function');
-      expect(typeof rootMod.getNodesStatus).toBe('function');
-      expect(typeof rootMod.runNodeChecks).toBe('function');
+      expect(typeof hcMod.createHcRunner).toBe('function');
+      expect(typeof hcMod.assertValidNodeName).toBe('function');
+      expect(typeof nodeStatusMod.getNodesStatus).toBe('function');
+      expect(typeof nodeChecksMod.runNodeChecks).toBe('function');
       expect(typeof cliMod.runCli).toBe('function');
       expect(typeof mcpMod.createKraalMcpServer).toBe('function');
       expect(typeof mcpMod.startKraalMcpStdioServer).toBe('function');
@@ -460,7 +468,9 @@ describe('M2-E2 Wave 3 cross-lane seams (MCP stdio E2E, 5 package exports, Docs 
       const prevNodesFile = process.env['KRAAL_NODES_FILE'];
       process.env['KRAAL_NODES_FILE'] = stubNodesFile;
       try {
-        const directStatus = await nodeMod.getNodesStatus(runner, { nodesFile: stubNodesFile });
+        const directStatus = await nodeStatusMod.getNodesStatus(runner, {
+          nodesFile: stubNodesFile,
+        });
         expect(directStatus.ok).toBe(true);
 
         const server = mcpMod.createKraalMcpServer({ hc: runner, version: pkg.version });
@@ -528,11 +538,11 @@ describe('M2-E2 Wave 3 cross-lane seams (MCP stdio E2E, 5 package exports, Docs 
       expect(docStatusError).toBeDefined();
 
       const hcMod = (await import(
-        pathToFileURL(resolve(repoRoot, pkg.exports['./hc']!.default)).href
-      )) as typeof import('../src/hc/index.js');
+        pathToFileURL(resolve(repoRoot, 'dist/hc/runner.js')).href
+      )) as typeof import('../src/hc/runner.js');
       const nodeMod = (await import(
-        pathToFileURL(resolve(repoRoot, pkg.exports['./node']!.default)).href
-      )) as typeof import('../src/node/index.js');
+        pathToFileURL(resolve(repoRoot, 'dist/node/status.js')).href
+      )) as typeof import('../src/node/status.js');
 
       // Compare live ok:true report keys against README NodesStatusReport example
       const runner = hcMod.createHcRunner({ binary: stubHcPath });

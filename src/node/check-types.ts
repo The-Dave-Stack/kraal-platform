@@ -1,13 +1,5 @@
 import type { CheckReasonCode } from './reason-codes.js';
 
-export { CHECK_REASON_CODES, NODE_STATUS_REASON_CODES } from './reason-codes.js';
-export type {
-  CheckReasonCode,
-  KnownCheckReasonCode,
-  KnownNodeStatusReasonCode,
-  NodeStatusReasonCode,
-} from './reason-codes.js';
-
 export type CheckStatus = 'pass' | 'warn' | 'fail' | 'info';
 
 export type OverallCheckStatus = 'pass' | 'warn' | 'fail';

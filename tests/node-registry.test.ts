@@ -10,7 +10,7 @@ import {
   parseNodeRegistry,
   resolveNodeRegistryPath,
   validateNodeRegistry,
-} from '../src/node/index.js';
+} from '../src/node/registry.js';
 
 describe('Kraal Node Registry (src/node/registry.ts)', () => {
   const tempDirs: string[] = [];

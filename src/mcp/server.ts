@@ -4,19 +4,14 @@ import { McpServer } from '@modelcontextprotocol/server';
 import { StdioServerTransport } from '@modelcontextprotocol/server/stdio';
 import { z } from 'zod';
 
-import { assertValidNodeName, createHcRunner } from '../hc/index.js';
-import type { HcRunner } from '../hc/index.js';
-import {
-  CHECK_REASON_CODES,
-  DEFAULT_PER_NODE_TIMEOUT_MS,
-  getNodesStatus,
-  runNodeChecks,
-} from '../node/index.js';
-import {
-  getAgentsStatus,
-  stripSensitiveAgentFieldsForMcp,
-  TELEMETRY_DEFAULT_PER_NODE_TIMEOUT_MS,
-} from '../telemetry/index.js';
+import { assertValidNodeName, createHcRunner } from '../hc/runner.js';
+import type { HcRunner } from '../hc/runner.js';
+import { runNodeChecks } from '../node/checks.js';
+import { CHECK_REASON_CODES } from '../node/reason-codes.js';
+import { getNodesStatus } from '../node/status.js';
+import { DEFAULT_PER_NODE_TIMEOUT_MS } from '../node/status-types.js';
+import { getAgentsStatus, stripSensitiveAgentFieldsForMcp } from '../telemetry/sources/agents.js';
+import { TELEMETRY_DEFAULT_PER_NODE_TIMEOUT_MS } from '../telemetry/types.js';
 
 export const MCP_SERVER_NAME = 'kraal-platform' as const;
 export const DEFAULT_MCP_SERVER_VERSION = '0.1.0' as const;

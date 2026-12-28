@@ -10,12 +10,12 @@ import type {
   McpHandler,
   NodeCheckHandler,
   NodeStatusHandler,
-} from '../src/cli/run.js';
+} from '../src/cli/types.js';
 import { getPackageVersion } from '../src/cli/version.js';
 import type { HcExecResult, HcRunner } from '../src/hc/runner.js';
 import type { NodeCheckReport } from '../src/node/check-types.js';
 import type { NodesStatusResult } from '../src/node/status-types.js';
-import type { AgentsStatusResult } from '../src/telemetry/index.js';
+import type { AgentsStatusResult } from '../src/telemetry/agents-types.js';
 
 function createCapturedIo(): { io: CliIo; stdout: () => string; stderr: () => string } {
   let out = '';

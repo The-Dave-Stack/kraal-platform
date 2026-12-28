@@ -1,8 +1,9 @@
 import { performance } from 'node:perf_hooks';
 
 import type { HcRunner } from '../../hc/runner.js';
-import type { CheckReasonCode, CheckResult } from '../check-types.js';
+import type { CheckResult } from '../check-types.js';
 import { CHECK_REASON_CODES } from '../reason-codes.js';
+import type { CheckReasonCode } from '../reason-codes.js';
 import { OPERATOR_AUTH_SCRIPT } from './probes.js';
 import {
   buildResult,

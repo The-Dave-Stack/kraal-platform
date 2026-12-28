@@ -13,3 +13,4 @@ This repository hosts **Kraal** (`The-Dave-Stack/kraal`).
    - Extensions to Cookout live in the sibling fork `The-Dave-Stack/cookout`, following `docs/cookout-fork-strategy.md` (SDK-first; minimal core hooks tracked in `PATCHES.md`).
 5. **Threat model before remote execution:** Complete `docs/threat-model.md` (M0) before provisioning or exposing any remote `herdr-core` transport (M1).
 6. **Keep `STATE.md` current:** Log milestone transitions and key decisions in `STATE.md` and `docs/decisions/`.
+7. **Zero barrel files:** Do not create `src/**/index.ts` files or re-export modules (`export ... from` or `import ...; export { ... }` workarounds); always import directly from defining modules. Enforced by ESLint.

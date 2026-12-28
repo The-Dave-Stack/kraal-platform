@@ -1,7 +1,7 @@
 import { Command, CommanderError, Option } from 'commander';
 
 import { createHcRunner } from '../hc/runner.js';
-import { startKraalMcpStdioServer } from '../mcp/index.js';
+import { startKraalMcpStdioServer } from '../mcp/server.js';
 import { runNodeChecks } from '../node/checks.js';
 import { exitCodeForReport, formatNodeCheckJson, formatNodeCheckTable } from '../node/format.js';
 import { getNodesStatus } from '../node/status.js';
@@ -31,23 +31,6 @@ import type {
   NodeStatusHandler,
 } from './types.js';
 import { getPackageVersion } from './version.js';
-
-export type {
-  AgentStatusContext,
-  AgentStatusHandler,
-  AgentStatusOptions,
-  CliDeps,
-  CliIo,
-  CliRuntime,
-  McpContext,
-  McpHandler,
-  NodeCheckContext,
-  NodeCheckHandler,
-  NodeCheckOptions,
-  NodeStatusContext,
-  NodeStatusHandler,
-  NodeStatusOptions,
-} from './types.js';
 
 const defaultIo: CliIo = {
   stdout: (text: string) => {
