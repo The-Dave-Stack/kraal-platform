@@ -202,6 +202,7 @@ const MUTABLE_REF_NAMES = new Set([
 const SAFE_BINARY_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const SAFE_SERVICE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._@-]{0,127}$/;
 const KNOWN_AGENT_STATES = new Set(['working', 'idle', 'done', 'blocked']);
+const SAFE_CLOSED_EPIC_STATUSES = new Set(['CLOSED', 'ABANDONED', 'DONE', 'ARCHIVED', 'MERGED']);
 
 function shellQuote(value: string): string {
   return `'${value.replace(/'/g, "'\\''")}'`;
@@ -403,9 +404,14 @@ export function buildSafetyProbeScript(config: ResolvedNodeConfig): string {
     "node -e '",
     'const fs = require("fs");',
     'const path = require("path");',
+    'const os = require("os");',
     'const cp = require("child_process");',
     'const storeDir = process.argv[1];',
     'const repoDirs = process.argv.slice(2);',
+    'const home = process.env.HOME || os.homedir();',
+    'const stateBase = process.env.XDG_STATE_HOME || path.join(home, ".local", "state");',
+    'const telDir = path.join(stateBase, "kraal", "telemetry", "agents");',
+    'const tidRe = /^[A-Za-z0-9_-]{1,64}$/;',
     'const result = { epicsReadable: true, epics: [], agentsReadable: true, agents: [], reposReadable: true, repos: [] };',
     'try {',
     '  if (storeDir && fs.existsSync(storeDir)) {',
@@ -432,10 +438,32 @@ export function buildSafetyProbeScript(config: ResolvedNodeConfig): string {
     '  else {',
     '    const parsed = JSON.parse(ls.stdout || "[]");',
     '    const items = Array.isArray(parsed) ? parsed : (Array.isArray(parsed.terminals) ? parsed.terminals : []);',
-    '    for (const item of items) {',
-    '      const name = String(item.name || item.address || "unknown");',
-    '      const state = typeof item.state === "string" ? item.state.toLowerCase() : (item.status && typeof item.status.state === "string" ? item.status.state.toLowerCase() : null);',
-    '      result.agents.push({ name, state });',
+    '    const liveItems = items.filter((t) => t && typeof t === "object" && t.state === "live");',
+    '    for (const item of liveItems) {',
+    '      const addr = typeof item.address === "string" ? item.address : "";',
+    '      const name = String(item.name || addr || "unknown");',
+    '      let telState = null;',
+    '      let hasTelFile = false;',
+    '      if (addr && tidRe.test(addr)) {',
+    '        const telPath = path.join(telDir, addr + ".json");',
+    '        if (fs.existsSync(telPath)) {',
+    '          hasTelFile = true;',
+    '          try {',
+    '            const tel = JSON.parse(fs.readFileSync(telPath, "utf8"));',
+    '            if (tel && typeof tel === "object" && typeof tel.state === "string" && tel.state.trim().length > 0) {',
+    '              telState = tel.state.trim().toLowerCase();',
+    '            }',
+    '          } catch {',
+    '            telState = null;',
+    '          }',
+    '        }',
+    '      }',
+    '      const hcStatus = typeof item.status === "string" && item.status.trim().length > 0 ? item.status.trim().toLowerCase() : (item.status && typeof item.status === "object" && typeof item.status.state === "string" && item.status.state.trim().length > 0 ? item.status.state.trim().toLowerCase() : null);',
+    '      const resolvedState = telState || hcStatus;',
+    '      const hasAgentLabel = Boolean(item.labels && typeof item.labels === "object" && typeof item.labels["pw.role"] === "string");',
+    '      if (resolvedState !== null || hasTelFile || hasAgentLabel) {',
+    '        result.agents.push({ name, state: resolvedState });',
+    '      }',
     '    }',
     '  }',
     '} catch {',
@@ -499,10 +527,13 @@ export function evaluateNodeSyncSafety(
   }
 
   const activeOrPausedEpics: string[] = [];
+  const unknownEpics: string[] = [];
   for (const epic of snapshot.epics) {
     const status = epic.status.trim().toUpperCase();
     if (status === 'ACTIVE' || status === 'PAUSED') {
       activeOrPausedEpics.push(`${redactSecrets(epic.name)} (${status})`);
+    } else if (!SAFE_CLOSED_EPIC_STATUSES.has(status)) {
+      unknownEpics.push(`${redactSecrets(epic.name)} (${status || 'UNKNOWN'})`);
     }
   }
   if (activeOrPausedEpics.length > 0) {
@@ -511,6 +542,13 @@ export function evaluateNodeSyncSafety(
       code: NODE_SYNC_ERROR_CODES.SAFETY_ACTIVE_OR_PAUSED_EPIC,
       message: `Hard stop (no override): active or paused epic(s) detected on node: ${activeOrPausedEpics.join(', ')}.`,
       activeOrPausedEpics,
+    };
+  }
+  if (unknownEpics.length > 0) {
+    return {
+      safe: false,
+      code: NODE_SYNC_ERROR_CODES.SAFETY_UNREADABLE_EPIC_STORE,
+      message: `Fail-closed safety stop: unrecognized or malformed epic status in node store: ${unknownEpics.join(', ')}.`,
     };
   }
 
@@ -1002,13 +1040,13 @@ function buildRollbackItems(
     {
       id: 'rollback-configs',
       domain: 'configs',
-      command: `test -f "${backupDir}/claude-settings.json" && cp -f "${backupDir}/claude-settings.json" "${config.claudeSettingsPath}"; test -f "${backupDir}/agy-settings.json" && cp -f "${backupDir}/agy-settings.json" "${config.agySettingsPath}"; true`,
+      command: `if [ -f "${backupDir}/claude-settings.json" ]; then cp -f "${backupDir}/claude-settings.json" "${config.claudeSettingsPath}" || exit 1; fi; if [ -f "${backupDir}/agy-settings.json" ]; then cp -f "${backupDir}/agy-settings.json" "${config.agySettingsPath}" || exit 1; fi`,
       remediationHint: `Manually restore Claude and agy settings.json from ${normalizeHomePath(backupDir)} on the node.`,
     },
     {
       id: 'rollback-units',
       domain: 'units',
-      command: `test -f "${backupDir}/${config.cookoutService}" && cp -f "${backupDir}/${config.cookoutService}" "$HOME/.config/systemd/user/${config.cookoutService}"; systemctl --user daemon-reload && systemctl --user restart ${cookoutSvc}`,
+      command: `if [ -f "${backupDir}/${config.cookoutService}" ]; then cp -f "${backupDir}/${config.cookoutService}" "$HOME/.config/systemd/user/${config.cookoutService}" || exit 1; fi && systemctl --user daemon-reload && systemctl --user restart ${cookoutSvc}`,
       remediationHint: `Inspect and restore systemd user unit ${config.cookoutService} from ${normalizeHomePath(backupDir)} and run "systemctl --user daemon-reload && systemctl --user restart ${config.cookoutService}".`,
     },
     {
@@ -1170,6 +1208,7 @@ async function applySyncToNode(
     `test -f "${config.agySettingsPath}" && cp -f "${config.agySettingsPath}" "${backupDir}/agy-settings.json" || true`,
     `test -f "$HOME/.config/systemd/user/${config.cookoutService}" && cp -f "$HOME/.config/systemd/user/${config.cookoutService}" "${backupDir}/${config.cookoutService}" || true`,
     `git -C "${config.parallelWorkDir}" rev-parse HEAD > "${backupDir}/parallel-work.ref" 2>/dev/null || true`,
+    `command -v kraalctl >/dev/null 2>&1 && cp -f "$(command -v kraalctl)" "${backupDir}/kraalctl.bin" || true`,
     `command -v ${cookoutBin} >/dev/null 2>&1 && cp -f "$(command -v ${cookoutBin})" "${backupDir}/cookout.bin" || true`,
   ].join(' && ');
 
@@ -1238,7 +1277,7 @@ async function applySyncToNode(
       id: 'sync-telemetry-collector',
       description: `Sync telemetry collector to pinned version ${targets.telemetryCollector}`,
       needed: componentByName.get('telemetry-collector')?.status !== 'upToDate',
-      command: `kraalctl --version >/dev/null 2>&1 && "$HOME/.local/bin/kraal-telemetry-install" --version ${shellQuote(targets.telemetryCollector)}`,
+      command: `_kbin=$(command -v kraalctl 2>/dev/null) && _kreal=$(readlink -f "$_kbin" 2>/dev/null || printf "%s" "$_kbin") && _pkg_root=$(dirname "$(dirname "$(dirname "$_kreal")")") && _installer="$_pkg_root/scripts/telemetry/install.sh"; if [ ! -f "$_installer" ]; then _npm_root=$(npm root -g 2>/dev/null || true); _installer="$_npm_root/kraalctl/scripts/telemetry/install.sh"; fi; test -f "$_installer" && sh "$_installer"`,
       rollbackCommand: rollbackItems[0]!.command,
     },
     {

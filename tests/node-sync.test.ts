@@ -1,3 +1,8 @@
+import { execFileSync } from 'node:child_process';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
 import { describe, expect, it, vi } from 'vitest';
 
 import { runCli } from '../src/cli/run.js';
@@ -6,6 +11,7 @@ import type { HcExecResult, HcRunner } from '../src/hc/runner.js';
 import {
   DEFAULT_PINNED_SYNC_TARGETS,
   NODE_SYNC_ERROR_CODES,
+  buildSafetyProbeScript,
   evaluateNodeSyncSafety,
   runNodeSync,
   validatePinnedSyncTargets,
@@ -340,6 +346,30 @@ describe('fail-closed --apply safety tiers (E4-10, E4-11)', () => {
       evaluateNodeSyncSafety(buildSafeSnapshot({ epicsReadable: false }), {
         allowIdleAgents: true,
       }),
+    ).toMatchObject({
+      safe: false,
+      code: NODE_SYNC_ERROR_CODES.SAFETY_UNREADABLE_EPIC_STORE,
+    });
+
+    expect(
+      evaluateNodeSyncSafety(
+        buildSafeSnapshot({
+          epics: [{ name: 'malformed-epic', status: 'UNKNOWN' }],
+        }),
+        { allowIdleAgents: true },
+      ),
+    ).toMatchObject({
+      safe: false,
+      code: NODE_SYNC_ERROR_CODES.SAFETY_UNREADABLE_EPIC_STORE,
+    });
+
+    expect(
+      evaluateNodeSyncSafety(
+        buildSafeSnapshot({
+          epics: [{ name: 'weird-epic', status: 'IN_FLIGHT_UNRECOGNIZED' }],
+        }),
+        { allowIdleAgents: true },
+      ),
     ).toMatchObject({
       safe: false,
       code: NODE_SYNC_ERROR_CODES.SAFETY_UNREADABLE_EPIC_STORE,
@@ -706,5 +736,125 @@ describe('CLI integration for kraalctl node sync', () => {
     expect(capture.stdout()).toContain('rollback: FAILED (partial rollback)');
     expect(capture.stdout()).toContain('remediation:');
     expect(capture.stderr()).toContain('SYNC_ROLLBACK_FAILED');
+  });
+});
+
+describe('safety probe script, snapshot, telemetry installer & rollback propagation', () => {
+  it('reads live agent states from telemetry files and hc item.status while ignoring exited terminals', () => {
+    const root = mkdtempSync(join(tmpdir(), 'kraal-sync-probe-'));
+    try {
+      const binDir = join(root, 'bin');
+      const stateHome = join(root, 'state');
+      const telDir = join(stateHome, 'kraal', 'telemetry', 'agents');
+      const storeDir = join(root, 'store');
+      const epicDir = join(storeDir, 'work', 'kraal', 'bad-epic');
+      mkdirSync(binDir, { recursive: true });
+      mkdirSync(telDir, { recursive: true });
+      mkdirSync(epicDir, { recursive: true });
+
+      // Telemetry file for live idle agent t10
+      writeFileSync(
+        join(telDir, 't10.json'),
+        JSON.stringify({ terminal: 't10', state: 'idle' }),
+        'utf8',
+      );
+      // Malformed STATE.md missing Status header -> must emit UNKNOWN
+      writeFileSync(join(epicDir, 'STATE.md'), '# Malformed\nEpic: bad-epic\n', 'utf8');
+
+      const hcPayload = JSON.stringify({
+        terminals: [
+          { address: 't10', name: 'idle-agent', state: 'live', status: 'working' },
+          { address: 't11', name: 'working-agent', state: 'live', status: 'working' },
+          { address: 't12', name: 'exited-agent', state: 'exited', status: 'working' },
+          { address: 't13', name: 'plain-shell', state: 'live', status: null },
+        ],
+      });
+      const fakeHc = join(binDir, 'hc');
+      writeFileSync(fakeHc, `#!/bin/sh\nprintf '%s\\n' '${hcPayload}'\n`, 'utf8');
+      chmodSync(fakeHc, 0o755);
+
+      const script = buildSafetyProbeScript({
+        cookoutBinary: 'cookout',
+        cookoutService: 'cookout-runner.service',
+        parallelWorkDir: join(root, 'nonexistent-pw'),
+        storeDir,
+        syncedRepoDirs: [],
+        claudeSettingsPath: join(root, 'claude.json'),
+        agySettingsPath: join(root, 'agy.json'),
+      });
+
+      const stdout = execFileSync('sh', ['-c', script], {
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          PATH: `${binDir}:${process.env['PATH'] ?? ''}`,
+          XDG_STATE_HOME: stateHome,
+        },
+      });
+
+      const snapshot = JSON.parse(stdout) as NodeSyncSafetySnapshot;
+      expect(snapshot.agentsReadable).toBe(true);
+      // t10 read 'idle' from telemetry file, t11 read 'working' from item.status, t12 exited ignored, t13 plain shell ignored
+      expect(snapshot.agents).toEqual([
+        { name: 'idle-agent', state: 'idle' },
+        { name: 'working-agent', state: 'working' },
+      ]);
+      expect(snapshot.epics).toEqual([{ name: 'bad-epic', status: 'UNKNOWN' }]);
+
+      // And evaluateNodeSyncSafety must fail closed on that malformed STATE.md
+      const safety = evaluateNodeSyncSafety(snapshot, { allowIdleAgents: true });
+      expect(safety.safe).toBe(false);
+      expect(safety.code).toBe(NODE_SYNC_ERROR_CODES.SAFETY_UNREADABLE_EPIC_STORE);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('backs up kraalctl.bin in snapshot, invokes bundled scripts/telemetry/install.sh, and never masks cp rollback failures with "; true"', async () => {
+    const executedCmds: string[] = [];
+    const hc: HcRunner = {
+      machineLs: vi.fn(async () => okExec(machinesJson([{ name: 'node-1', state: 'connected' }]))),
+      execOnNode: vi.fn(async (_node, args) => {
+        const script = args[2] ?? '';
+        executedCmds.push(script);
+        if (script.includes('KRAALCTL_VERSION=')) {
+          return okExec(
+            buildProbeStdout({
+              TELEMETRY_COLLECTOR_VERSION: 'v0.0.1',
+            }),
+          );
+        }
+        if (script.includes('epicsReadable')) {
+          return okExec(JSON.stringify(buildSafeSnapshot()));
+        }
+        if (script.includes('systemctl --user is-active') && script.includes('JSON.parse')) {
+          return failExec(1, 'force rollback');
+        }
+        return okExec('ok');
+      }),
+    };
+
+    const report = await runNodeSync(hc, {
+      node: 'node-1',
+      all: false,
+      apply: true,
+      allowIdleAgents: false,
+      json: true,
+    });
+
+    const applyRes = report.applyResults?.[0];
+    const snapshotStep = applyRes?.steps.find((s) => s.id === 'snapshot-pre-sync');
+    expect(snapshotStep?.command).toContain('kraalctl.bin');
+
+    const telemetryStep = applyRes?.steps.find((s) => s.id === 'sync-telemetry-collector');
+    expect(telemetryStep?.command).toContain('scripts/telemetry/install.sh');
+    expect(telemetryStep?.command).not.toContain('kraal-telemetry-install');
+
+    const rollbackConfigsCmd = applyRes?.rollback?.commands[0] ?? '';
+    const rollbackUnitsCmd = applyRes?.rollback?.commands[1] ?? '';
+    expect(rollbackConfigsCmd).not.toContain('; true');
+    expect(rollbackConfigsCmd).toContain('|| exit 1');
+    expect(rollbackUnitsCmd).toContain('|| exit 1');
+    expect(rollbackUnitsCmd).toContain('fi && systemctl --user daemon-reload');
   });
 });
