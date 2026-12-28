@@ -16,10 +16,66 @@ export const NODE_REGISTRY_ERROR_CODES = {
 export type NodeRegistryErrorCode =
   (typeof NODE_REGISTRY_ERROR_CODES)[keyof typeof NODE_REGISTRY_ERROR_CODES];
 
+export type CookoutMode = 'npm' | 'external';
+
 export interface NodeRegistryEntry {
   name: string;
   description?: string;
   tags?: string[];
+  cookoutMode?: CookoutMode;
+  cookoutBin?: string;
+  cookoutService?: string;
+  cookoutPackage?: string;
+  epicStore?: string;
+  pluginDir?: string;
+}
+
+const SAFE_COOKOUT_BIN_RE = /^(?:~\/|\/)?[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*$/;
+const SAFE_SYSTEMD_UNIT_RE = /^[A-Za-z0-9][A-Za-z0-9._@-]{0,127}$/;
+const SAFE_NPM_PACKAGE_RE = /^(?:@[a-z0-9][a-z0-9._-]{0,63}\/)?[a-z0-9][a-z0-9._-]{0,127}$/;
+// eslint-disable-next-line no-control-regex
+const UNSAFE_REMOTE_PATH_RE = /["'`;$|&<>\\(){}*?[\]!#\u0000-\u001f\u007f]/;
+
+export function isSafeCookoutBinary(value: string): boolean {
+  if (value.length === 0 || value.length > 256) {
+    return false;
+  }
+  if (value.startsWith('-') || value.includes('..')) {
+    return false;
+  }
+  return SAFE_COOKOUT_BIN_RE.test(value);
+}
+
+export function isSafeSystemdUnit(value: string): boolean {
+  return SAFE_SYSTEMD_UNIT_RE.test(value);
+}
+
+export function isSafeNpmPackageName(value: string): boolean {
+  if (value.length === 0 || value.length > 214 || value.includes('..')) {
+    return false;
+  }
+  return SAFE_NPM_PACKAGE_RE.test(value);
+}
+
+export function isSafeRemotePath(value: string): boolean {
+  if (value.length === 0 || value.length > 512) {
+    return false;
+  }
+  if (value !== value.trim()) {
+    return false;
+  }
+  if (value === '~' || value === '$HOME') {
+    return true;
+  }
+  const remainder = value.startsWith('~/')
+    ? value.slice(2)
+    : value.startsWith('$HOME/')
+      ? value.slice('$HOME/'.length)
+      : value;
+  if (remainder.length === 0) {
+    return false;
+  }
+  return !UNSAFE_REMOTE_PATH_RE.test(remainder);
 }
 
 export interface NodeRegistry {
@@ -78,6 +134,37 @@ const nodeRegistryEntrySchema = z
     name: nodeNameSchema,
     description: z.string().max(256).optional(),
     tags: z.array(z.string().min(1).max(64)).max(32).optional(),
+    cookoutMode: z.enum(['npm', 'external']).optional(),
+    cookoutBin: z
+      .string()
+      .refine(isSafeCookoutBinary, {
+        message: 'cookoutBin must be a safe binary name or path without shell metacharacters.',
+      })
+      .optional(),
+    cookoutService: z
+      .string()
+      .refine(isSafeSystemdUnit, {
+        message: 'cookoutService must be a valid systemd unit name.',
+      })
+      .optional(),
+    cookoutPackage: z
+      .string()
+      .refine(isSafeNpmPackageName, {
+        message: 'cookoutPackage must be a valid npm package name (e.g. "@ai-hero/cookout").',
+      })
+      .optional(),
+    epicStore: z
+      .string()
+      .refine((v) => v === 'none' || isSafeRemotePath(v), {
+        message: 'epicStore must be "none" or a non-empty path without control characters.',
+      })
+      .optional(),
+    pluginDir: z
+      .string()
+      .refine(isSafeRemotePath, {
+        message: 'pluginDir must be a non-empty path without control characters.',
+      })
+      .optional(),
   })
   .strict();
 
@@ -143,6 +230,12 @@ export function validateNodeRegistry(input: unknown): LoadNodeRegistryResult {
       name: entry.name,
       ...(entry.description !== undefined ? { description: entry.description } : {}),
       ...(entry.tags !== undefined ? { tags: [...entry.tags] } : {}),
+      ...(entry.cookoutMode !== undefined ? { cookoutMode: entry.cookoutMode } : {}),
+      ...(entry.cookoutBin !== undefined ? { cookoutBin: entry.cookoutBin } : {}),
+      ...(entry.cookoutService !== undefined ? { cookoutService: entry.cookoutService } : {}),
+      ...(entry.cookoutPackage !== undefined ? { cookoutPackage: entry.cookoutPackage } : {}),
+      ...(entry.epicStore !== undefined ? { epicStore: entry.epicStore } : {}),
+      ...(entry.pluginDir !== undefined ? { pluginDir: entry.pluginDir } : {}),
     });
   }
 

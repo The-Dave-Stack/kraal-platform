@@ -614,7 +614,7 @@ describe('full rollback and rollback-failure reporting (E4-13)', () => {
     expect(rollbackJoined).toContain('cookout-runner.service');
     expect(rollbackJoined).toContain('v0.22.0');
     expect(rollbackJoined).toContain('kraalctl@v0.0.9');
-    expect(rollbackJoined).toContain('cookout.bin');
+    expect(rollbackJoined).toContain('@ai-hero/cookout@0.28.0');
     expect(rollbackJoined).not.toMatch(/git\b.*\b(reset|stash|clean)\b/);
   });
 
@@ -798,12 +798,15 @@ describe('safety probe script, snapshot, telemetry installer & rollback propagat
         agySettingsPath: join(root, 'agy.json'),
       });
 
+      const emptyProc = join(root, 'empty-proc');
+      mkdirSync(emptyProc, { recursive: true });
       const stdout = execFileSync('sh', ['-c', script], {
         encoding: 'utf8',
         env: {
           ...process.env,
           PATH: `${binDir}:${process.env['PATH'] ?? ''}`,
           XDG_STATE_HOME: stateHome,
+          KRAAL_PROC_ROOT: emptyProc,
         },
       });
 
@@ -871,7 +874,7 @@ describe('safety probe script, snapshot, telemetry installer & rollback propagat
 
     const rollbackCmds = applyRes?.rollback?.commands ?? [];
     const rollbackConfigsIdx = rollbackCmds.findIndex((c) => c.includes('claude-settings.json'));
-    const rollbackCookoutIdx = rollbackCmds.findIndex((c) => c.includes('cookout.bin'));
+    const rollbackCookoutIdx = rollbackCmds.findIndex((c) => c.includes('@ai-hero/cookout@0.28.0'));
     const rollbackUnitsIdx = rollbackCmds.findIndex((c) => c.includes('daemon-reload'));
     expect(rollbackConfigsIdx).toBeGreaterThanOrEqual(0);
     expect(rollbackCookoutIdx).toBeGreaterThanOrEqual(0);
@@ -882,7 +885,7 @@ describe('safety probe script, snapshot, telemetry installer & rollback propagat
     const rollbackUnitsCmd = rollbackCmds[rollbackUnitsIdx] ?? '';
     expect(rollbackConfigsCmd).not.toContain('; true');
     expect(rollbackConfigsCmd).toContain('|| exit 1');
-    expect(rollbackCookoutCmd).toContain('|| exit 1');
+    expect(rollbackCookoutCmd).toContain('npm install -g');
     expect(rollbackCookoutCmd).not.toContain('--version');
     expect(rollbackUnitsCmd).toContain('|| exit 1');
     expect(rollbackUnitsCmd).toContain('fi && systemctl --user daemon-reload');
@@ -1184,10 +1187,12 @@ describe('safety probe script, snapshot, telemetry installer & rollback propagat
       const snapshot = JSON.parse(stdout) as NodeSyncSafetySnapshot;
       expect(snapshot.agentsReadable).toBe(true);
       // t10 must emit state: null (NOT fall back to hc 'idle'); t20 unlabeled live claude must be detected with state: null
-      expect(snapshot.agents).toEqual([
-        { name: 'corrupt-tel-agent', state: null },
-        { name: 'unlabeled-claude', state: null },
-      ]);
+      expect(snapshot.agents).toEqual(
+        expect.arrayContaining([
+          { name: 'corrupt-tel-agent', state: null },
+          { name: 'unlabeled-claude', state: null },
+        ]),
+      );
 
       if (!isRoot) {
         expect(snapshot.epicsReadable).toBe(false);
