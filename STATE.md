@@ -1,8 +1,8 @@
 # Kraal — Project State
 
-- **Last updated:** 2026-12-26
-- **Stage:** **M1 complete** (isolated Incus VM node provisioned, verified, and linked via `hc`; operator logins and first remote `parallel-work` epic `M2-E0` executed on the node; ADRs `0007`–`0012` accepted; M1 runbook published). **M2 in progress** — `M2-E1` complete (`kraalctl node check`), `M2-E2` complete (merged via PR `#40`: core-first architecture ADR `0011`, `commander` CLI, `node check` hardening, `node status --json`, read-only `kraalctl mcp`), `M2-E3` in progress (ADR `0012`, explicit Kraal node registry, pluggable telemetry engine, standalone fail-open collector, `kraalctl agent status [--local] --json`, `kraal_agent_status` read-only MCP tool), managed by **`kraal-pm`** (`parallel-work` PM, GitHub Issues tracker).
-- **Tested Cookout version:** See [`cookout-compat.txt`](cookout-compat.txt) (`0.26.0`).
+- **Last updated:** 2026-12-28
+- **Stage:** **M1 complete** (isolated Incus VM node provisioned, verified, and linked via `hc`; operator logins and first remote `parallel-work` epic `M2-E0` executed on the node; ADRs `0007`–`0012` accepted; M1 runbook published). **M2 closing via `M2-E4`** — `M2-E1` complete (`kraalctl node check`), `M2-E2` complete (PR `#40`: core-first architecture ADR `0011`, `commander` CLI, `node check` hardening, `node status --json`, read-only `kraalctl mcp`), `M2-E3` complete (PR `#60`: ADR `0012`, explicit Kraal node registry, pluggable telemetry engine, standalone fail-open collector, `kraalctl agent status [--local] --json`, `kraal_agent_status` read-only MCP tool), and `M2-E4` closing `M2` (zero-barrel hygiene, MIT `LICENSE` & `bin`-only `kraalctl` npm package, PID-reuse-safe collector GC, `kraalctl host prepare`, `kraalctl node init`, `kraalctl node sync`, OIDC npm Trusted Publishing pipeline, reusable Cookout upgrade runbook `#62`, and docs alignment), managed by **`kraal-pm`** (`parallel-work` PM, GitHub Issues tracker).
+- **Tested Cookout version:** See [`cookout-compat.txt`](cookout-compat.txt) (`0.26.0`; upgrade runbook published in [`docs/cookout-upgrade-runbook.md`](docs/cookout-upgrade-runbook.md)).
 
 ---
 
@@ -24,7 +24,7 @@
   - `0008`: TypeScript + Node 26 LTS + `pnpm` as the primary stack for Kraal CLI and codebase.
   - `0009`: Node network reachability — isolated internal NAT (`incusbr0`) via SSH `ProxyCommand` by default, optional Tailscale or explicit L2 LAN bridge in M2+.
   - `0010`: Platform/package/CLI branding — `kraal-platform` (`The-Dave-Stack/kraal-platform`), primary CLI binary `kraalctl`, and optional short alias `krl`.
-  - `0011`: Core-first architecture for CLI, MCP, and dual UIs (`src/hc/`, `src/node/`, `src/telemetry/` isolated from `src/cli/`, `src/mcp/` via `eslint-plugin-boundaries`; separate `package.json` `exports`; structured reason codes + `AbortSignal`; read-only MCP v2 over `stdio`).
+  - `0011`: Core-first architecture for CLI, MCP, and dual UIs (`src/hc/`, `src/node/`, `src/telemetry/` isolated from `src/cli/`, `src/mcp/` via `eslint-plugin-boundaries`; structured reason codes + `AbortSignal`; read-only MCP v2 over `stdio`; updated in `M2-E4` with zero-barrel hygiene and `bin`-only `kraalctl` packaging).
   - `0012`: VM node topology, explicit Kraal node registry (`~/.config/kraal/nodes.json`, hypervisor hosts excluded), node autonomy invariant (`--local` mode), and v1/M2 primary-workstation routing.
 - [x] **M1 — First remote Kraal node (personal repos only):**
   - [x] Validated native remote `agy` execution controlled from local `herdr-app`.
@@ -34,8 +34,8 @@
 - [ ] **M2 — `kraalctl` (alias `krl`) TypeScript CLI in `kraal-platform` (`host prepare`, `node init`, `node check`, `node sync`, `node status`, `agent status`, `mcp`):**
   - [x] `M2-E1` complete: TypeScript CLI scaffold + `kraalctl node check` (+ `krl` alias) + docs/ADR `0010` (merged to `main` via PR `#18`).
   - [x] `M2-E2` complete: Core-first architecture (ADR `0011` + `eslint-plugin-boundaries`), `commander` CLI, `node check` security/privacy hardening, `kraalctl node status --json`, read-only `kraalctl mcp` (`stdio`), and docs alignment (merged to `main` via PR `#40`).
-  - [ ] `M2-E3` in progress: ADR `0012`, explicit Kraal node registry (`~/.config/kraal/nodes.json`), pluggable telemetry engine (`src/telemetry/`), standalone fail-open collector (`scripts/telemetry/`), `kraalctl node check` `telemetry-collector` check, `kraalctl agent status [--local] --json`, `kraal_agent_status` read-only MCP tool, and docs alignment.
-  - [ ] Subsequent epics: `kraalctl host prepare`, `kraalctl node init`, and declarative non-secret `kraalctl node sync`.
+  - [x] `M2-E3` complete: ADR `0012`, explicit Kraal node registry (`~/.config/kraal/nodes.json`), pluggable telemetry engine (`src/telemetry/`), standalone fail-open collector (`scripts/telemetry/`), `kraalctl node check` `telemetry-collector` check, `kraalctl agent status [--local] --json`, `kraal_agent_status` read-only MCP tool, and docs alignment (merged to `main` via PR `#60`).
+  - [ ] `M2-E4` closing `M2`: Zero-barrel hygiene (ESLint-enforced, all `src/**/index.ts` removed), MIT `LICENSE` & `bin`-only `kraalctl` (`krl`) npm package, PID-reuse-safe collector GC (`kraal-telemetry-gc`), `kraalctl host prepare`, `kraalctl node init`, `kraalctl node sync` (fail-closed safety tiers, rollback, non-destructive portable profile merge, `updatePolicy: notify`), OIDC npm Trusted Publishing workflow + clean container smoke, reusable Cookout upgrade runbook (`docs/cookout-upgrade-runbook.md`, closes `#62`), and full docs alignment (pending final disposable-VM `--apply` smoke, independent verification, and owner-approved merge to `main`).
   - Re-evaluate monorepo tooling (e.g. Nx) once real packages exist.
 - [ ] **M3 — Auto-scheduler (v2 placement):**
   - Automated placement scoring readiness (data locality) → per-account subscription quota → live CPU/RAM load.
