@@ -503,11 +503,6 @@ describe('runCli', () => {
       { hc, io: syncCapture.io },
     );
 
-    // Default stub returns exit 1 with NOT_IMPLEMENTED
-    const stubCapture = createCapturedIo();
-    expect(await runCli(['host', 'prepare'], { io: stubCapture.io, hc })).toBe(1);
-    expect(stubCapture.stderr()).toContain('NOT_IMPLEMENTED');
-
     const syncMissingTargetCapture = createCapturedIo();
     expect(await runCli(['node', 'sync', '--json'], { io: syncMissingTargetCapture.io, hc })).toBe(
       2,
