@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { HcExecResult, HcRunner } from '../src/hc/runner.js';
+import { writeNodeRegistryAtomic } from '../src/node/node-init.js';
 import {
   DEFAULT_PINNED_SYNC_TARGETS,
   DEFAULT_SYNC_ROLLBACK_TIMEOUT_MS,
@@ -26,7 +27,7 @@ import {
   mergeClaudeSettings,
   sanitizePortableHarnessProfile,
 } from '../src/node/profile.js';
-import { parseNodeRegistry } from '../src/node/registry.js';
+import { loadNodeRegistry, parseNodeRegistry } from '../src/node/registry.js';
 
 function okExec(stdout: string, durationMs = 5): HcExecResult {
   return { stdout, stderr: '', exitCode: 0, durationMs };
@@ -292,6 +293,47 @@ describe('E4-22 remediation contracts (node sync, profile, registry, rollback)',
         const res = parseNodeRegistry(JSON.stringify({ schemaVersion: '1', nodes: [badEntry] }));
         expect(res.ok).toBe(false);
       }
+    });
+
+    it('preserves existing node cookoutMode, epicStore, and other optional fields when adding a second node via writeNodeRegistryAtomic()', async () => {
+      const root = makeTempDir();
+      const nodesFile = join(root, 'nodes.json');
+
+      const existingEntry = {
+        name: 'vm-existing',
+        description: 'Externally managed Cookout node',
+        tags: ['dev'],
+        cookoutMode: 'external' as const,
+        cookoutBin: '/usr/local/bin/cookout',
+        cookoutService: 'custom-cookout.service',
+        cookoutPackage: '@scope/custom-cookout',
+        epicStore: '~/Development/parallel-work-store',
+        pluginDir: '~/plugins/parallel-work',
+      };
+
+      await writeNodeRegistryAtomic(nodesFile, {
+        schemaVersion: '1',
+        nodes: [existingEntry],
+      });
+
+      const firstLoad = await loadNodeRegistry({ nodesFile });
+      expect(firstLoad.ok).toBe(true);
+      if (!firstLoad.ok) throw new Error(firstLoad.error.message);
+
+      // Register a second node using the same load -> append -> writeNodeRegistryAtomic path as node init
+      await writeNodeRegistryAtomic(nodesFile, {
+        schemaVersion: '1',
+        nodes: [...firstLoad.registry.nodes, { name: 'vm-second', epicStore: 'none' }],
+      });
+
+      const secondLoad = await loadNodeRegistry({ nodesFile });
+      expect(secondLoad.ok).toBe(true);
+      if (!secondLoad.ok) throw new Error(secondLoad.error.message);
+
+      expect(secondLoad.registry.nodes).toEqual([
+        existingEntry,
+        { name: 'vm-second', epicStore: 'none' },
+      ]);
     });
   });
 
