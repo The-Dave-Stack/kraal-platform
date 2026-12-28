@@ -5,6 +5,7 @@ import { delimiter, join } from 'node:path';
 
 import { detectHcError } from '../../hc/protocol.js';
 import type { HcExecResult, HcRunner } from '../../hc/runner.js';
+import { OFFLINE_HC_ERROR_KINDS } from '../../node/fleet.js';
 import { sanitizeToken } from '../../node/sanitize.js';
 import {
   AGENTS_TELEMETRY_SOURCE_ID,
@@ -50,18 +51,6 @@ const IPV4_PATTERN = /\b(?:\d{1,3}\.){3}\d{1,3}\b/;
 const AGENT_ENGINE_SET: ReadonlySet<string> = new Set(AGENT_ENGINES);
 const AGENT_STATE_SET: ReadonlySet<string> = new Set(AGENT_STATES);
 
-const OFFLINE_HC_ERROR_KINDS = new Set([
-  'disconnected',
-  'not_connected',
-  'unreachable',
-  'machine_offline',
-  'machine_disconnected',
-  'connection_refused',
-  'connection_closed',
-  'not_found',
-  'machine_not_found',
-]);
-
 const LOCAL_TOP_LEVEL_ERROR_CODES = new Set<string>([
   TELEMETRY_ERROR_CODES.HC_MISSING,
   TELEMETRY_ERROR_CODES.HC_EXEC_FAILED,
@@ -103,7 +92,7 @@ export const REMOTE_AGENTS_PROBE_SCRIPT = [
   '  if (t.startsWith("\\"")) { const i = t.indexOf("\\"", 1); exe = i >= 0 ? t.slice(1, i) : t.slice(1); }',
   '  else if (t.startsWith("\\x27")) { const i = t.indexOf("\\x27", 1); exe = i >= 0 ? t.slice(1, i) : t.slice(1); }',
   '  else { const i = t.search(/\\s/); exe = i >= 0 ? t.slice(0, i) : t; }',
-  '  if (!exe) return false;',
+  '  if (!exe || path.basename(exe) !== "kraal-telemetry-statusline") return false;',
   '  if (exe.startsWith("~/")) exe = path.join(home, exe.slice(2));',
   '  if (exe.includes("/")) return isExecFile(exe);',
   '  for (const d of (process.env.PATH || "").split(path.delimiter)) {',

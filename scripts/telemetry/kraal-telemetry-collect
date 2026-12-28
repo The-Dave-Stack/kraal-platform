@@ -78,4 +78,6 @@ out="$(jq -c --arg engine "$engine" --arg tid "$tid" --argjson now "$(date +%s)"
 tmp="$dir/.${tid}.$$"
 printf '%s\n' "$out" > "$tmp" 2>/dev/null && mv -f "$tmp" "$dir/${tid}.json" 2>/dev/null
 rm -f "$tmp" 2>/dev/null
+gc_script="$(dirname "$0")/kraal-telemetry-gc"
+[ -x "$gc_script" ] && KRAAL_GC_MIN_AGE_SECS="${KRAAL_GC_MIN_AGE_SECS:-30}" "$gc_script" >/dev/null 2>&1 || true
 exit 0

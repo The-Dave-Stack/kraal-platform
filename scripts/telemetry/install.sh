@@ -164,7 +164,7 @@ install_binaries() {
   src_real="$(cd "$src_dir" && pwd -P)"
   bin_real="$(cd "$bin_dir" && pwd -P)"
   local script tmp
-  for script in kraal-telemetry-statusline kraal-telemetry-collect; do
+  for script in kraal-telemetry-statusline kraal-telemetry-collect kraal-telemetry-gc; do
     if [ ! -f "$src_dir/$script" ]; then
       printf 'Error: collector script not found: %s\n' "$src_dir/$script" >&2
       exit 1
@@ -194,13 +194,24 @@ extract_statusline_command() {
   ' "$file"
 }
 
+shell_quote_path() {
+  local p="$1"
+  if [[ "$p" =~ ^[A-Za-z0-9_./:-]+$ ]]; then
+    printf '%s' "$p"
+  else
+    printf "'%s'" "${p//\'/\'\\\'\'}"
+  fi
+}
+
 install_engine() {
   local engine="$1"
-  local settings_file chain_file prev_sl_file existing_cmd target_cmd updated
+  local settings_file chain_file prev_sl_file existing_cmd target_cmd updated bin_real collector_path
   settings_file="$(settings_path_for "$engine")"
   chain_file="$chain_dir/chain.${engine}"
   prev_sl_file="$chain_dir/prev-statusline.${engine}.json"
-  target_cmd="$bin_dir/kraal-telemetry-statusline $engine"
+  bin_real="$(cd "$bin_dir" && pwd -P)"
+  collector_path="$(shell_quote_path "$bin_real/kraal-telemetry-statusline")"
+  target_cmd="$collector_path $engine"
 
   existing_cmd="$(extract_statusline_command "$settings_file")"
 

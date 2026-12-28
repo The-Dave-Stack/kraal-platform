@@ -3,9 +3,6 @@ import type { NodeRegistry } from './registry.js';
 
 export const NODE_STATUS_SCHEMA_VERSION = '1' as const;
 
-export const DEFAULT_PER_NODE_TIMEOUT_MS = 5_000;
-export const DEFAULT_TOTAL_TIMEOUT_MS = 10_000;
-
 export type NodeStatus = 'online' | 'offline' | 'degraded' | 'timeout' | 'unknown';
 
 export const NODE_STATUS_ERROR_CODES = {

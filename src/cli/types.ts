@@ -1,4 +1,9 @@
 import type { HcRunner } from '../hc/runner.js';
+import type {
+  HostPrepareOptions,
+  NodeInitOptions,
+  NodeSyncOptions,
+} from '../node/lifecycle-types.js';
 
 export interface CliIo {
   stdout: (text: string) => void;
@@ -51,6 +56,26 @@ export type AgentStatusHandler = (
   context: AgentStatusContext,
 ) => Promise<number>;
 
+export interface LifecycleCommandContext {
+  hc: HcRunner;
+  io: CliIo;
+}
+
+export type HostPrepareHandler = (
+  options: HostPrepareOptions,
+  context: LifecycleCommandContext,
+) => Promise<number>;
+
+export type NodeInitHandler = (
+  options: NodeInitOptions,
+  context: LifecycleCommandContext,
+) => Promise<number>;
+
+export type NodeSyncHandler = (
+  options: NodeSyncOptions,
+  context: LifecycleCommandContext,
+) => Promise<number>;
+
 export interface McpContext {
   hc: HcRunner;
   version: string;
@@ -65,6 +90,9 @@ export interface CliDeps {
   nodeCheckHandler?: NodeCheckHandler;
   nodeStatusHandler?: NodeStatusHandler;
   agentStatusHandler?: AgentStatusHandler;
+  hostPrepareHandler?: HostPrepareHandler;
+  nodeInitHandler?: NodeInitHandler;
+  nodeSyncHandler?: NodeSyncHandler;
   mcpHandler?: McpHandler;
 }
 
@@ -75,6 +103,9 @@ export interface CliRuntime {
   nodeCheckHandler: NodeCheckHandler;
   nodeStatusHandler: NodeStatusHandler;
   agentStatusHandler: AgentStatusHandler;
+  hostPrepareHandler: HostPrepareHandler;
+  nodeInitHandler: NodeInitHandler;
+  nodeSyncHandler: NodeSyncHandler;
   mcpHandler: McpHandler;
   setExitCode: (code: number) => void;
 }
