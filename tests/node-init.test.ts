@@ -131,7 +131,7 @@ describe('node init (E4-06, E4-07, E4-08)', () => {
     // ssh-hardening groups reload fallback so apt-get / config failures are never swallowed
     const sshHardeningStep = result.steps.find((s) => s.id === 'ssh-hardening')!;
     expect(sshHardeningStep.command).toContain(
-      '&& (systemctl reload ssh || systemctl reload sshd)',
+      '&& (systemctl try-reload-or-restart ssh || systemctl try-reload-or-restart sshd)',
     );
 
     // D-W2-3: usermod -p '*' MUST precede hc registration / SSH bootstrap

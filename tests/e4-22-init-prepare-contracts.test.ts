@@ -5,12 +5,17 @@ import { join } from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
-import { hasRealPort53Conflict, runHostPrepare } from '../src/node/host-prepare.js';
+import {
+  extractIncusBridgeIpv4,
+  hasRealPort53Conflict,
+  runHostPrepare,
+} from '../src/node/host-prepare.js';
 import type { LocalCommandOptions, LocalCommandRunner } from '../src/node/host-prepare.js';
 import {
   NODE_INIT_TIMEOUTS,
   buildCloudInitUserData,
   buildHcMachineAddArgs,
+  buildSshViaCommand,
   exitCodeForNodeInit,
   extractIncusVmIpv4,
   runNodeInit,
@@ -486,8 +491,10 @@ describe('node init & host prepare remediation contracts', () => {
         if (command === 'incus' && args[0] === 'exec' && args[5]?.includes('SSH_HARDENED=1')) {
           return {
             stdout: [
+              'SSH_CONF_EXISTS=1',
               'SSH_HARDENED=1',
-              'SHADOW_UNLOCKED=1',
+              'KRAAL_SHADOW_UNLOCKED=1',
+              'ADMIN_SHADOW_UNLOCKED=1',
               'SYSCTL_OK=1',
               'LINGER=yes',
               'TOOLCHAIN_OK=1',
@@ -835,6 +842,442 @@ describe('node init & host prepare remediation contracts', () => {
       expect(res.steps.find((s) => s.id === 'incus-storage-pool')?.status).toBe('applied');
       expect(res.steps.find((s) => s.id === 'incus-profile-root')?.status).toBe('applied');
       expect(res.steps.find((s) => s.id === 'incus-profile-eth0')?.status).toBe('applied');
+    });
+  });
+
+  describe('6. E4-22 r2 surgical fixes & E4-16 readiness', () => {
+    it('fails closed with STATE_PROBE_FAILED (0 mutations, 0 rollbacks) when state probe fails on an existing Incus VM or native node', async () => {
+      const incusCalls: RecordedCall[] = [];
+      const incusRunner: LocalCommandRunner = async (command, args) => {
+        incusCalls.push({ command, args });
+        if (command === 'incus' && args[0] === 'info') {
+          return { stdout: 'Name: existing-vm\nStatus: RUNNING\n', stderr: '', exitCode: 0 };
+        }
+        if (command === 'incus' && args[0] === 'exec' && args[5]?.includes('SSH_HARDENED=1')) {
+          return { stdout: '', stderr: 'Command timed out after 30000ms', exitCode: 124 };
+        }
+        if (command === 'hc' && args[0] === 'machine' && args[1] === 'ls') {
+          return { stdout: '[]\n', stderr: '', exitCode: 0 };
+        }
+        return { stdout: '', stderr: '', exitCode: 0 };
+      };
+
+      const incusRes = await runNodeInit({
+        node: 'existing-vm',
+        type: 'incus',
+        apply: true,
+        nodesFile,
+        runner: incusRunner,
+      });
+
+      expect(incusRes.ok).toBe(false);
+      expect(incusRes.error?.code).toBe('STATE_PROBE_FAILED');
+      expect(incusRes.steps).toEqual([]);
+      expect(incusRes.rollback).toBeUndefined();
+      // Zero mutating commands (no apt-get, usermod, sysctl, enable-linger, hc machine add, incus delete)
+      const incusCmdText = incusCalls.map((c) => `${c.command} ${c.args.join(' ')}`).join('\n');
+      expect(incusCmdText).not.toContain('apt-get');
+      expect(incusCmdText).not.toContain('usermod');
+      expect(incusCmdText).not.toContain('enable-linger');
+      expect(incusCmdText).not.toContain('machine add');
+      expect(incusCmdText).not.toContain('delete -f');
+
+      // Native node state probe failure in --apply also fails closed with 0 mutations
+      const nativeCalls: RecordedCall[] = [];
+      const nativeRunner: LocalCommandRunner = async (command, args) => {
+        nativeCalls.push({ command, args });
+        if (command === 'ssh' && args[1]?.includes('SSH_HARDENED=1')) {
+          return { stdout: '', stderr: 'ssh: connect to host timed out', exitCode: 255 };
+        }
+        if (command === 'hc' && args[0] === 'machine' && args[1] === 'ls') {
+          return { stdout: '[]\n', stderr: '', exitCode: 0 };
+        }
+        return { stdout: '', stderr: '', exitCode: 0 };
+      };
+
+      const nativeRes = await runNodeInit({
+        node: 'native-broken',
+        type: 'native',
+        apply: true,
+        nodesFile,
+        runner: nativeRunner,
+      });
+      expect(nativeRes.ok).toBe(false);
+      expect(nativeRes.error?.code).toBe('STATE_PROBE_FAILED');
+      expect(nativeRes.steps).toEqual([]);
+      expect(nativeCalls.some((c) => c.args.join(' ').includes('usermod'))).toBe(false);
+    });
+
+    it('probes kraal and kraal-admin shadow lock separately; when only kraal-admin is locked, rollback re-locks ONLY kraal-admin', async () => {
+      const calls: RecordedCall[] = [];
+      const runner: LocalCommandRunner = async (command, args) => {
+        calls.push({ command, args });
+        if (command === 'incus' && args[0] === 'info') {
+          return { stdout: 'Name: partial-shadow\nStatus: RUNNING\n', stderr: '', exitCode: 0 };
+        }
+        if (command === 'incus' && args[0] === 'exec' && args[5]?.includes('SSH_HARDENED=1')) {
+          return {
+            stdout: [
+              'SSH_CONF_EXISTS=1',
+              'SSH_HARDENED=1',
+              'KRAAL_SHADOW_UNLOCKED=1',
+              'ADMIN_SHADOW_UNLOCKED=0',
+              'SYSCTL_OK=1',
+              'LINGER=yes',
+              'TOOLCHAIN_OK=1',
+            ].join('\n'),
+            stderr: '',
+            exitCode: 0,
+          };
+        }
+        if (command === 'incus' && args[0] === 'list') {
+          return {
+            stdout: JSON.stringify([
+              {
+                name: 'partial-shadow',
+                state: {
+                  network: {
+                    eth0: {
+                      addresses: [{ family: 'inet', address: '192.0.2.40', scope: 'global' }],
+                    },
+                  },
+                },
+              },
+            ]),
+            stderr: '',
+            exitCode: 0,
+          };
+        }
+        if (command === 'hc' && args[0] === 'machine' && args[1] === 'ls') {
+          return { stdout: '[]\n', stderr: '', exitCode: 0 };
+        }
+        if (command === 'hc' && args[0] === 'machine' && args[1] === 'add') {
+          return { stdout: '', stderr: 'hc bootstrap failed', exitCode: 1 };
+        }
+        return { stdout: '', stderr: '', exitCode: 0 };
+      };
+
+      const res = await runNodeInit({
+        node: 'partial-shadow',
+        type: 'incus',
+        apply: true,
+        nodesFile,
+        runner,
+      });
+
+      expect(res.ok).toBe(false);
+      expect(res.rollback?.attempted).toBe(true);
+      expect(res.rollback?.succeeded).toBe(true);
+
+      const unlockCall = calls.find(
+        (c) => c.command === 'incus' && c.args[5]?.includes("usermod -p '*'"),
+      );
+      expect(unlockCall?.args[5]).toBe("usermod -p '*' kraal-admin");
+
+      const relockCall = calls.find(
+        (c) => c.command === 'incus' && c.args[5]?.includes("usermod -p '!'"),
+      );
+      expect(relockCall?.args[5]).toBe("usermod -p '!' kraal-admin");
+      expect(relockCall?.args[5]).not.toMatch(/usermod -p '!' kraal(?:\s|$)/);
+    });
+
+    it('backs up pre-existing 99-kraal.conf with different content and restores backup on rollback instead of deleting it', async () => {
+      const calls: RecordedCall[] = [];
+      const runner: LocalCommandRunner = async (command, args) => {
+        calls.push({ command, args });
+        if (command === 'incus' && args[0] === 'info') {
+          return { stdout: 'Name: custom-ssh-vm\nStatus: RUNNING\n', stderr: '', exitCode: 0 };
+        }
+        if (command === 'incus' && args[0] === 'exec' && args[5]?.includes('SSH_HARDENED=1')) {
+          return {
+            stdout: [
+              'SSH_CONF_EXISTS=1',
+              'KRAAL_SHADOW_UNLOCKED=1',
+              'ADMIN_SHADOW_UNLOCKED=1',
+              'SYSCTL_OK=1',
+              'LINGER=yes',
+              'TOOLCHAIN_OK=1',
+            ].join('\n'),
+            stderr: '',
+            exitCode: 0,
+          };
+        }
+        if (command === 'incus' && args[0] === 'list') {
+          return {
+            stdout: JSON.stringify([
+              {
+                name: 'custom-ssh-vm',
+                state: {
+                  network: {
+                    eth0: {
+                      addresses: [{ family: 'inet', address: '192.0.2.41', scope: 'global' }],
+                    },
+                  },
+                },
+              },
+            ]),
+            stderr: '',
+            exitCode: 0,
+          };
+        }
+        if (command === 'hc' && args[0] === 'machine' && args[1] === 'ls') {
+          return { stdout: '[]\n', stderr: '', exitCode: 0 };
+        }
+        if (command === 'hc' && args[0] === 'machine' && args[1] === 'add') {
+          return { stdout: '', stderr: 'hc bootstrap failed', exitCode: 1 };
+        }
+        return { stdout: '', stderr: '', exitCode: 0 };
+      };
+
+      const res = await runNodeInit({
+        node: 'custom-ssh-vm',
+        type: 'incus',
+        apply: true,
+        nodesFile,
+        runner,
+      });
+
+      expect(res.ok).toBe(false);
+      expect(res.rollback?.attempted).toBe(true);
+      expect(res.rollback?.succeeded).toBe(true);
+
+      const applySshCall = calls.find(
+        (c) => c.command === 'incus' && c.args[5]?.includes('apt-get update'),
+      );
+      expect(applySshCall?.args[5]).toContain(
+        'cp -p /etc/ssh/sshd_config.d/99-kraal.conf /etc/ssh/sshd_config.d/.99-kraal.conf.kraal-bak &&',
+      );
+      expect(applySshCall?.args[5]).toContain(
+        '(systemctl try-reload-or-restart ssh || systemctl try-reload-or-restart sshd)',
+      );
+
+      const allCmds = calls.map((c) => `${c.command} ${c.args.join(' ')}`).join('\n');
+      expect(allCmds).toContain(
+        'mv -f /etc/ssh/sshd_config.d/.99-kraal.conf.kraal-bak /etc/ssh/sshd_config.d/99-kraal.conf',
+      );
+      expect(allCmds).not.toContain('rm -f /etc/ssh/sshd_config.d/99-kraal.conf');
+    });
+
+    it('polls incus exec -- true until VM agent is ready before running cloud-init status --wait', async () => {
+      let agentAttempts = 0;
+      const order: string[] = [];
+      const runner: LocalCommandRunner = async (command, args) => {
+        if (command === 'incus' && args[0] === 'info') {
+          return { stdout: '', stderr: 'not found', exitCode: 1 };
+        }
+        if (command === 'incus' && args[0] === 'exec' && args[3] === 'true') {
+          agentAttempts += 1;
+          order.push(`agent-probe-${agentAttempts}`);
+          if (agentAttempts < 3) {
+            return { stdout: '', stderr: 'Error: VM agent isnt currently running', exitCode: 1 };
+          }
+          return { stdout: '', stderr: '', exitCode: 0 };
+        }
+        if (command === 'incus' && args[0] === 'exec' && args[3] === 'cloud-init') {
+          order.push('cloud-init-wait');
+          return { stdout: 'status: done\n', stderr: '', exitCode: 0 };
+        }
+        if (command === 'incus' && args[0] === 'list') {
+          return {
+            stdout: JSON.stringify([
+              {
+                name: 'vm-boot-poll',
+                state: {
+                  network: {
+                    eth0: {
+                      addresses: [{ family: 'inet', address: '192.0.2.50', scope: 'global' }],
+                    },
+                  },
+                },
+              },
+            ]),
+            stderr: '',
+            exitCode: 0,
+          };
+        }
+        return { stdout: '[]\n', stderr: '', exitCode: 0 };
+      };
+
+      const res = await runNodeInit({
+        node: 'vm-boot-poll',
+        type: 'incus',
+        apply: true,
+        nodesFile,
+        sshPubkey: pubkeyFile,
+        runner,
+        vmAgentWaitMs: 5_000,
+        vmAgentPollIntervalMs: 1,
+      });
+
+      expect(res.ok).toBe(true);
+      expect(agentAttempts).toBe(3);
+      expect(order).toEqual(['agent-probe-1', 'agent-probe-2', 'agent-probe-3', 'cloud-init-wait']);
+    });
+
+    it('fails closed with NODE_ALREADY_REGISTERED_VM_MISSING when node is registered in hc or registry but Incus VM is missing', async () => {
+      const calls: RecordedCall[] = [];
+      const runner: LocalCommandRunner = async (command, args) => {
+        calls.push({ command, args });
+        if (command === 'incus' && args[0] === 'info') {
+          return { stdout: '', stderr: 'Error: Instance not found', exitCode: 1 };
+        }
+        if (command === 'hc' && args[0] === 'machine' && args[1] === 'ls') {
+          return { stdout: JSON.stringify([{ name: 'wrong-host-vm' }]), stderr: '', exitCode: 0 };
+        }
+        return { stdout: '', stderr: '', exitCode: 0 };
+      };
+
+      const applyRes = await runNodeInit({
+        node: 'wrong-host-vm',
+        type: 'incus',
+        apply: true,
+        nodesFile,
+        sshPubkey: pubkeyFile,
+        runner,
+      });
+      expect(applyRes.ok).toBe(false);
+      expect(applyRes.error?.code).toBe('NODE_ALREADY_REGISTERED_VM_MISSING');
+      expect(calls.some((c) => c.command === 'incus' && c.args[0] === 'init')).toBe(false);
+
+      const dryRes = await runNodeInit({
+        node: 'wrong-host-vm',
+        type: 'incus',
+        apply: false,
+        nodesFile,
+        sshPubkey: pubkeyFile,
+        runner,
+      });
+      expect(dryRes.ok).toBe(true);
+      expect(dryRes.warnings?.some((w) => w.includes('already registered'))).toBe(true);
+    });
+
+    it('registers via ssh -i <privKeyPath> when autodetected non-default key has a local private key (without copying it)', async () => {
+      const homeWithKraalKey = join(tempDir, 'home-with-kraal-key');
+      const sshDir = join(homeWithKraalKey, '.ssh');
+      await mkdir(sshDir, { recursive: true });
+      const privKeyPath = join(sshDir, 'id_ed25519_kraal');
+      const pubKeyPath = join(sshDir, 'id_ed25519_kraal.pub');
+      await writeFile(pubKeyPath, `${TEST_PUBKEY}\n`, 'utf8');
+      await writeFile(privKeyPath, 'mock-private-key-placeholder\n', 'utf8');
+
+      const calls: RecordedCall[] = [];
+      const runner: LocalCommandRunner = async (command, args) => {
+        calls.push({ command, args });
+        if (command === 'incus' && args[0] === 'info') {
+          return { stdout: '', stderr: 'not found', exitCode: 1 };
+        }
+        if (command === 'incus' && args[0] === 'list') {
+          return {
+            stdout: JSON.stringify([
+              {
+                name: 'vm-via-key',
+                state: {
+                  network: {
+                    eth0: {
+                      addresses: [{ family: 'inet', address: '192.0.2.77', scope: 'global' }],
+                    },
+                  },
+                },
+              },
+            ]),
+            stderr: '',
+            exitCode: 0,
+          };
+        }
+        return { stdout: '[]\n', stderr: '', exitCode: 0 };
+      };
+
+      const res = await runNodeInit({
+        node: 'vm-via-key',
+        type: 'incus',
+        apply: true,
+        homeDir: homeWithKraalKey,
+        nodesFile,
+        runner,
+      });
+
+      expect(res.ok).toBe(true);
+      const hcAddCall = calls.find(
+        (c) => c.command === 'hc' && c.args[0] === 'machine' && c.args[1] === 'add',
+      );
+      expect(hcAddCall?.args).toEqual([
+        'machine',
+        'add',
+        '--name',
+        'vm-via-key',
+        '--via',
+        buildSshViaCommand(privKeyPath, 'kraal@192.0.2.77'),
+        '--install',
+      ]);
+      // Private key material was NEVER injected into cloud-init
+      const initCall = calls.find((c) => c.command === 'incus' && c.args[0] === 'init');
+      expect(initCall?.args.join(' ')).not.toContain('mock-private-key-placeholder');
+    });
+
+    it('host prepare ignores incusbr0 own bridge IP on port 53 when incusbr0 already exists', async () => {
+      const bridgeShowOut = [
+        'config:',
+        '  ipv4.address: 10.222.55.1/24',
+        '  ipv4.nat: "true"',
+        '  ipv6.address: none',
+        'name: incusbr0',
+        'type: bridge',
+      ].join('\n');
+      expect(extractIncusBridgeIpv4(bridgeShowOut)).toBe('10.222.55.1');
+
+      const ssOwnBridge = 'UNCONN 0 0 10.222.55.1:53 0.0.0.0:* users:(("dnsmasq",pid=1200,fd=6))\n';
+      const ssOwnBridgeIface =
+        'UNCONN 0 0 10.222.55.1%incusbr0:53 0.0.0.0:* users:(("dnsmasq",pid=1200,fd=6))\n';
+      expect(
+        hasRealPort53Conflict(ssOwnBridge, {
+          ignoredHosts: ['10.222.55.1'],
+          bridgeName: 'incusbr0',
+        }),
+      ).toBe(false);
+      expect(hasRealPort53Conflict(ssOwnBridgeIface, { bridgeName: 'incusbr0' })).toBe(false);
+
+      const runner: LocalCommandRunner = async (command, args) => {
+        const key = [command, ...args].join(' ');
+        if (key === 'ufw status verbose') {
+          return {
+            stdout: [
+              'Status: active',
+              'Default: deny (incoming), allow (outgoing), deny (routed)',
+              '22/tcp ALLOW IN Anywhere',
+              '10.0.0.0/8 DENY FWD Anywhere on incusbr0',
+              '172.16.0.0/12 DENY FWD Anywhere on incusbr0',
+              '192.168.0.0/16 DENY FWD Anywhere on incusbr0',
+              '67/udp on incusbr0 ALLOW IN Anywhere',
+              '53 on incusbr0 ALLOW IN Anywhere',
+              'Anywhere ALLOW FWD Anywhere on incusbr0',
+            ].join('\n'),
+            stderr: '',
+            exitCode: 0,
+          };
+        }
+        if (
+          key === 'systemctl is-active incus.socket' ||
+          key === 'systemctl is-active incus.service'
+        ) {
+          return { stdout: 'active\n', stderr: '', exitCode: 0 };
+        }
+        if (key === 'incus network show incusbr0') {
+          return { stdout: bridgeShowOut, stderr: '', exitCode: 0 };
+        }
+        if (key === 'ss -ulnpH sport = :53' || key === 'ss -tlnpH sport = :53') {
+          return { stdout: ssOwnBridge, stderr: '', exitCode: 0 };
+        }
+        return { stdout: '', stderr: '', exitCode: 0 };
+      };
+
+      const res = await runHostPrepare({
+        runner,
+        pathExists: async () => true,
+      });
+
+      expect(res.ok).toBe(true);
+      expect(res.warnings ?? []).toEqual([]);
+      expect(res.steps.every((s) => s.status === 'already_satisfied')).toBe(true);
     });
   });
 });
