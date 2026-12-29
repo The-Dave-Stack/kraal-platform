@@ -83,15 +83,7 @@ const MAX_LOCAL_COMMAND_OUTPUT_BYTES = 10 * 1024 * 1024;
 const LOCAL_COMMAND_KILL_GRACE_MS = 2_000;
 const LOCAL_COMMAND_POST_SIGKILL_SETTLE_MS = 250;
 
-function killLocalCommandTree(child: ChildProcess, signal: NodeJS.Signals): void {
-  if (child.pid !== undefined && process.platform !== 'win32') {
-    try {
-      process.kill(-child.pid, signal);
-      return;
-    } catch {
-      // Fall through to direct child kill if the process group is gone or inaccessible.
-    }
-  }
+function killLocalCommand(child: ChildProcess, signal: NodeJS.Signals): void {
   try {
     child.kill(signal);
   } catch {
@@ -117,9 +109,10 @@ export function defaultLocalCommandRunner(
   const timeout = options?.timeoutMs ?? DEFAULT_LOCAL_COMMAND_TIMEOUT_MS;
   return new Promise<LocalCommandResult>((resolve) => {
     // Ignore stdin (/dev/null) so non-interactive commands like `incus init` get immediate EOF.
+    // Keep detached: false so Ctrl+C / SIGINT propagates to child commands and /dev/tty stays available.
     const child = spawn(command, [...args], {
       stdio: ['ignore', 'pipe', 'pipe'],
-      detached: process.platform !== 'win32',
+      detached: false,
       windowsHide: true,
     });
 
@@ -168,10 +161,10 @@ export function defaultLocalCommandRunner(
       timeoutTimer = setTimeout(() => {
         if (settled) return;
         timedOut = true;
-        killLocalCommandTree(child, 'SIGTERM');
+        killLocalCommand(child, 'SIGTERM');
         killTimer = setTimeout(() => {
           if (settled) return;
-          killLocalCommandTree(child, 'SIGKILL');
+          killLocalCommand(child, 'SIGKILL');
           postSigkillTimer = setTimeout(() => {
             child.stdout?.destroy();
             child.stderr?.destroy();

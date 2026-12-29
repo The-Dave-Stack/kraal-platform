@@ -1,4 +1,4 @@
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { existsSync, realpathSync, statSync } from 'node:fs';
 import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -1701,5 +1701,134 @@ exit 0
       expect(res.stdout).toBe('hello-out');
       expect(res.stderr).toBe('hello-err');
     });
+
+    it.skipIf(process.platform === 'win32')(
+      'propagates SIGINT to child incus init so Ctrl+C does not leave an orphan process running',
+      async () => {
+        const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+        const binPath = resolve(repoRoot, 'dist/bin/kraalctl.js');
+        const nodeInitSrc = resolve(repoRoot, 'src/node/node-init.ts');
+        const hostPrepareSrc = resolve(repoRoot, 'src/node/host-prepare.ts');
+
+        if (
+          !existsSync(binPath) ||
+          statSync(binPath).mtimeMs <
+            Math.max(statSync(nodeInitSrc).mtimeMs, statSync(hostPrepareSrc).mtimeMs)
+        ) {
+          execFileSync('pnpm', ['build'], { cwd: repoRoot, stdio: 'pipe' });
+        }
+
+        const fakeBinDir = join(tempDir, 'sigint-bin');
+        const fakeHome = join(tempDir, 'sigint-home');
+        const fakeConfig = join(tempDir, 'sigint-config');
+        const pidFile = join(tempDir, 'incus-init.pid');
+        await mkdir(fakeBinDir, { recursive: true });
+        await mkdir(fakeHome, { recursive: true });
+        await mkdir(fakeConfig, { recursive: true });
+
+        const incusStubPath = join(fakeBinDir, 'incus');
+        const incusStub = `#!/usr/bin/env sh
+set -eu
+if [ "$1" = "info" ]; then
+  echo "Error: Instance not found" >&2
+  exit 1
+fi
+if [ "$1" = "init" ]; then
+  printf '%s\\n' "$$" > "\${KRAAL_TEST_INCUS_PID_FILE}.tmp"
+  mv "\${KRAAL_TEST_INCUS_PID_FILE}.tmp" "$KRAAL_TEST_INCUS_PID_FILE"
+  exec sleep 5
+fi
+exit 0
+`;
+        await writeFile(incusStubPath, incusStub, 'utf8');
+        await chmod(incusStubPath, 0o755);
+
+        const isProcessAlive = (pid: number): boolean => {
+          try {
+            process.kill(pid, 0);
+            return true;
+          } catch (err: unknown) {
+            return (err as NodeJS.ErrnoException).code !== 'ESRCH';
+          }
+        };
+
+        const waitUntil = async (predicate: () => boolean, timeoutMs: number): Promise<boolean> => {
+          const deadline = Date.now() + timeoutMs;
+          while (Date.now() < deadline) {
+            if (predicate()) return true;
+            await new Promise((r) => setTimeout(r, 25));
+          }
+          return predicate();
+        };
+
+        const child = spawn(
+          process.execPath,
+          [
+            binPath,
+            'node',
+            'init',
+            'vm-sigint-orphan',
+            '--type',
+            'incus',
+            '--apply',
+            '--ssh-pubkey',
+            pubkeyFile,
+          ],
+          {
+            cwd: repoRoot,
+            detached: true,
+            stdio: ['ignore', 'pipe', 'pipe'],
+            env: {
+              ...process.env,
+              HOME: fakeHome,
+              XDG_CONFIG_HOME: fakeConfig,
+              PATH: `${fakeBinDir}:${process.env['PATH'] ?? ''}`,
+              KRAAL_TEST_INCUS_PID_FILE: pidFile,
+            },
+          },
+        );
+
+        let incusPid: number | undefined;
+        try {
+          expect(child.pid).toBeDefined();
+          const kraalPid = child.pid!;
+
+          const pidFileAppeared = await waitUntil(() => existsSync(pidFile), 5_000);
+          expect(pidFileAppeared).toBe(true);
+
+          incusPid = Number((await readFile(pidFile, 'utf8')).trim());
+          expect(Number.isInteger(incusPid) && incusPid > 0).toBe(true);
+          expect(isProcessAlive(incusPid)).toBe(true);
+
+          const exited = new Promise<void>((resolveExit) => {
+            child.once('close', () => resolveExit());
+          });
+
+          process.kill(-kraalPid, 'SIGINT');
+
+          await Promise.race([exited, new Promise((r) => setTimeout(r, 2_000))]);
+
+          const incusDied = await waitUntil(() => !isProcessAlive(incusPid!), 1_500);
+          expect(incusDied).toBe(true);
+          expect(isProcessAlive(incusPid)).toBe(false);
+        } finally {
+          if (child.pid !== undefined && isProcessAlive(child.pid)) {
+            try {
+              process.kill(-child.pid, 'SIGKILL');
+            } catch {
+              // Ignore if already gone.
+            }
+          }
+          if (incusPid !== undefined && isProcessAlive(incusPid)) {
+            try {
+              process.kill(incusPid, 'SIGKILL');
+            } catch {
+              // Ignore if already gone.
+            }
+          }
+        }
+      },
+      15_000,
+    );
   });
 });
