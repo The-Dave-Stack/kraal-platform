@@ -1,4 +1,5 @@
-import { execFile } from 'node:child_process';
+import { spawn } from 'node:child_process';
+import type { ChildProcess } from 'node:child_process';
 import { access } from 'node:fs/promises';
 
 import { redactSecrets } from './checks/utils.js';
@@ -77,34 +78,147 @@ export function sanitizeHostText(text: string): string {
   return redacted;
 }
 
+const DEFAULT_LOCAL_COMMAND_TIMEOUT_MS = 30_000;
+const MAX_LOCAL_COMMAND_OUTPUT_BYTES = 10 * 1024 * 1024;
+const LOCAL_COMMAND_KILL_GRACE_MS = 2_000;
+const LOCAL_COMMAND_POST_SIGKILL_SETTLE_MS = 250;
+
+function killLocalCommandTree(child: ChildProcess, signal: NodeJS.Signals): void {
+  if (child.pid !== undefined && process.platform !== 'win32') {
+    try {
+      process.kill(-child.pid, signal);
+      return;
+    } catch {
+      // Fall through to direct child kill if the process group is gone or inaccessible.
+    }
+  }
+  try {
+    child.kill(signal);
+  } catch {
+    // Ignore errors when the child has already exited.
+  }
+}
+
+function appendBoundedChunk(chunks: Buffer[], currentBytes: number, chunk: Buffer): number {
+  if (currentBytes >= MAX_LOCAL_COMMAND_OUTPUT_BYTES) {
+    return currentBytes;
+  }
+  const remaining = MAX_LOCAL_COMMAND_OUTPUT_BYTES - currentBytes;
+  const slice = chunk.byteLength <= remaining ? chunk : chunk.subarray(0, remaining);
+  chunks.push(slice);
+  return currentBytes + slice.byteLength;
+}
+
 export function defaultLocalCommandRunner(
   command: string,
   args: readonly string[],
   options?: LocalCommandOptions,
 ): Promise<LocalCommandResult> {
-  const timeout = options?.timeoutMs ?? 30_000;
+  const timeout = options?.timeoutMs ?? DEFAULT_LOCAL_COMMAND_TIMEOUT_MS;
   return new Promise<LocalCommandResult>((resolve) => {
-    execFile(command, [...args], { encoding: 'utf8', timeout }, (error, stdout, stderr) => {
-      if (!error) {
-        resolve({ stdout, stderr, exitCode: 0 });
-        return;
+    // Ignore stdin (/dev/null) so non-interactive commands like `incus init` get immediate EOF.
+    const child = spawn(command, [...args], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      detached: process.platform !== 'win32',
+      windowsHide: true,
+    });
+
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    let settled = false;
+    let timedOut = false;
+
+    let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
+    let killTimer: ReturnType<typeof setTimeout> | undefined;
+    let postSigkillTimer: ReturnType<typeof setTimeout> | undefined;
+
+    const cleanup = (): void => {
+      if (timeoutTimer !== undefined) {
+        clearTimeout(timeoutTimer);
+        timeoutTimer = undefined;
       }
-      const err = error as NodeJS.ErrnoException & { killed?: boolean; signal?: string | null };
-      const timedOut = err.code === 'ETIMEDOUT' || (err.killed === true && Boolean(err.signal));
-      const errCode = err.code;
-      const exitCode = timedOut
-        ? 124
-        : typeof errCode === 'number'
-          ? errCode
-          : errCode === 'ENOENT'
-            ? 127
-            : 1;
-      const detail = stderr || (timedOut ? `Command timed out after ${timeout}ms` : error.message);
-      resolve({
+      if (killTimer !== undefined) {
+        clearTimeout(killTimer);
+        killTimer = undefined;
+      }
+      if (postSigkillTimer !== undefined) {
+        clearTimeout(postSigkillTimer);
+        postSigkillTimer = undefined;
+      }
+    };
+
+    const settle = (result: LocalCommandResult): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(result);
+    };
+
+    child.stdout?.on('data', (chunk: Buffer) => {
+      stdoutBytes = appendBoundedChunk(stdoutChunks, stdoutBytes, chunk);
+    });
+
+    child.stderr?.on('data', (chunk: Buffer) => {
+      stderrBytes = appendBoundedChunk(stderrChunks, stderrBytes, chunk);
+    });
+
+    if (timeout > 0) {
+      timeoutTimer = setTimeout(() => {
+        if (settled) return;
+        timedOut = true;
+        killLocalCommandTree(child, 'SIGTERM');
+        killTimer = setTimeout(() => {
+          if (settled) return;
+          killLocalCommandTree(child, 'SIGKILL');
+          postSigkillTimer = setTimeout(() => {
+            child.stdout?.destroy();
+            child.stderr?.destroy();
+            const stdout = Buffer.concat(stdoutChunks).toString('utf8');
+            const stderr = Buffer.concat(stderrChunks).toString('utf8');
+            settle({
+              stdout,
+              stderr: stderr || `Command timed out after ${timeout}ms`,
+              exitCode: 124,
+            });
+          }, LOCAL_COMMAND_POST_SIGKILL_SETTLE_MS);
+          postSigkillTimer.unref();
+        }, LOCAL_COMMAND_KILL_GRACE_MS);
+        killTimer.unref();
+      }, timeout);
+      timeoutTimer.unref();
+    }
+
+    child.on('error', (error: NodeJS.ErrnoException) => {
+      const stdout = Buffer.concat(stdoutChunks).toString('utf8');
+      const stderr = Buffer.concat(stderrChunks).toString('utf8');
+      const exitCode = error.code === 'ENOENT' ? 127 : 1;
+      settle({
         stdout,
-        stderr: detail,
+        stderr: stderr || error.message,
         exitCode,
       });
+    });
+
+    child.on('close', (code: number | null, signal: NodeJS.Signals | null) => {
+      const stdout = Buffer.concat(stdoutChunks).toString('utf8');
+      const stderr = Buffer.concat(stderrChunks).toString('utf8');
+      if (timedOut) {
+        settle({
+          stdout,
+          stderr: stderr || `Command timed out after ${timeout}ms`,
+          exitCode: 124,
+        });
+        return;
+      }
+      if (code === 0) {
+        settle({ stdout, stderr, exitCode: 0 });
+        return;
+      }
+      const exitCode = typeof code === 'number' ? code : 1;
+      const detail = stderr || (signal ? `Command terminated by signal ${signal}` : '');
+      settle({ stdout, stderr: detail, exitCode });
     });
   });
 }

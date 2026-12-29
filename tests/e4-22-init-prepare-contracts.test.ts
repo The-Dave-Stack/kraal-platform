@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import {
+  defaultLocalCommandRunner,
   extractIncusBridgeIpv4,
   hasRealPort53Conflict,
   runHostPrepare,
@@ -1288,8 +1289,13 @@ describe('node init & host prepare remediation contracts', () => {
       const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
       const binPath = resolve(repoRoot, 'dist/bin/kraalctl.js');
       const nodeInitSrc = resolve(repoRoot, 'src/node/node-init.ts');
+      const hostPrepareSrc = resolve(repoRoot, 'src/node/host-prepare.ts');
 
-      if (!existsSync(binPath) || statSync(binPath).mtimeMs < statSync(nodeInitSrc).mtimeMs) {
+      if (
+        !existsSync(binPath) ||
+        statSync(binPath).mtimeMs <
+          Math.max(statSync(nodeInitSrc).mtimeMs, statSync(hostPrepareSrc).mtimeMs)
+      ) {
         execFileSync('pnpm', ['build'], { cwd: repoRoot, stdio: 'pipe' });
       }
 
@@ -1307,6 +1313,12 @@ set -eu
 if [ "$1" = "info" ]; then
   echo "Error: Instance not found" >&2
   exit 1
+fi
+if [ "$1" = "init" ]; then
+  if [ ! -t 0 ]; then
+    cat >/dev/null
+  fi
+  exit 0
 fi
 if [ "$1" = "list" ]; then
   printf '%s\n' '[{"name":"vm-cli-retry","state":{"network":{"eth0":{"addresses":[{"family":"inet","address":"192.0.2.88","scope":"global"}]}}}}]'
@@ -1645,5 +1657,49 @@ exit 0
       expect(execRes.status).toBe(0);
       expect(execRes.stdout.trim()).toBe('kraal-prefix-ok');
     }, 45_000);
+  });
+
+  describe('9. defaultLocalCommandRunner closes stdin (immediate EOF), enforces timeouts, and reports ENOENT', () => {
+    it('closes stdin immediately so commands reading stdin (e.g. cat / incus init) get EOF without hanging', async () => {
+      const startedAt = performance.now();
+      const res = await defaultLocalCommandRunner('sh', ['-c', 'cat'], { timeoutMs: 3_000 });
+      const elapsedMs = performance.now() - startedAt;
+
+      expect(res.exitCode).toBe(0);
+      expect(res.stdout).toBe('');
+      expect(res.stderr).toBe('');
+      expect(elapsedMs).toBeLessThan(1_000);
+    });
+
+    it('enforces timeoutMs, terminates the child process tree, and resolves with exitCode 124', async () => {
+      const startedAt = performance.now();
+      const res = await defaultLocalCommandRunner('sh', ['-c', 'sleep 5'], { timeoutMs: 150 });
+      const elapsedMs = performance.now() - startedAt;
+
+      expect(res.exitCode).toBe(124);
+      expect(res.stderr.toLowerCase()).toContain('timed out');
+      expect(elapsedMs).toBeLessThan(3_000);
+    });
+
+    it('resolves with exitCode 127 when the binary does not exist (ENOENT)', async () => {
+      const res = await defaultLocalCommandRunner('kraal-nonexistent-binary-e4-16', [], {
+        timeoutMs: 3_000,
+      });
+
+      expect(res.exitCode).toBe(127);
+      expect(res.stderr).toContain('ENOENT');
+    });
+
+    it('captures stdout, stderr, and non-zero exit codes accurately', async () => {
+      const res = await defaultLocalCommandRunner(
+        'sh',
+        ['-c', 'printf "hello-out"; printf "hello-err" >&2; exit 42'],
+        { timeoutMs: 3_000 },
+      );
+
+      expect(res.exitCode).toBe(42);
+      expect(res.stdout).toBe('hello-out');
+      expect(res.stderr).toBe('hello-err');
+    });
   });
 });
