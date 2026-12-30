@@ -5,8 +5,12 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
-import { assertValidNodeName as assertValidNodeNameFromIndex } from '../src/hc/index.js';
-import { assertValidNodeName, computeRemoteTimeoutSecs, createHcRunner } from '../src/hc/runner.js';
+import {
+  assertValidNodeName,
+  computeRemoteTimeoutSecs,
+  createHcRunner,
+  isValidNodeName,
+} from '../src/hc/runner.js';
 import type { ExecFileFn } from '../src/hc/runner.js';
 
 describe('computeRemoteTimeoutSecs', () => {
@@ -345,11 +349,35 @@ if (mode === '--mode-sleep') {
     expect(mockExecFile.mock.calls[0]?.[0]).toBe('hc');
   });
 
-  it('exports canonical assertValidNodeName from both runner and hc barrel', () => {
-    expect(assertValidNodeNameFromIndex).toBe(assertValidNodeName);
-    expect(() => assertValidNodeName('node-1')).not.toThrow();
-    expect(() => assertValidNodeName('bad node')).toThrow(/Invalid node name/);
-    expect(() => assertValidNodeName('-flag')).toThrow(/Invalid node name/);
+  it('exports canonical isValidNodeName and assertValidNodeName from hc runner', () => {
+    for (const valid of ['node-1', 'kraal-vm-1', 'node_a.1', 'A', '0node']) {
+      expect(isValidNodeName(valid)).toBe(true);
+      expect(() => assertValidNodeName(valid)).not.toThrow();
+    }
+    for (const invalid of [
+      '',
+      ' ',
+      'bad node',
+      ' node-1',
+      'node-1 ',
+      '-flag',
+      '.hidden',
+      'user@host',
+      'node;ls',
+      'node|cat',
+      'node&bg',
+      'node$HOME',
+      'node`id`',
+      'node(1)',
+      'node<in',
+      'node>out',
+      'node\\esc',
+      "node'q",
+      'node"q',
+    ]) {
+      expect(isValidNodeName(invalid)).toBe(false);
+      expect(() => assertValidNodeName(invalid)).toThrow(/Invalid node name/);
+    }
   });
 
   it('clamps finite local timeoutMs > 600_000 in machineLs as well as execOnNode', async () => {

@@ -22,7 +22,7 @@ export function formatNodesStatusTable(result: NodesStatusResult): string {
   }
 
   if (result.nodes.length === 0) {
-    return `Nodes: 0 registered (checked in ${result.durationMs}ms)\nNo nodes registered in hc.\n`;
+    return `Nodes: 0 registered (checked in ${result.durationMs}ms)\nNo nodes registered in Kraal node registry.\n`;
   }
 
   const lines: string[] = [];

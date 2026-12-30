@@ -850,4 +850,54 @@ describe('E3-17 — kraalctl node check telemetry-collector', () => {
       harnesses: { claude: 'absent', agy: 'configured' },
     });
   });
+
+  it('rejects non-collector commands containing kraal-telemetry-statusline as an argument and accepts quoted paths with spaces', async () => {
+    const tmp = makeTempDir('kraal-basename-check-');
+    const home = join(tmp, 'home');
+    const binWithSpaces = join(tmp, 'my bin dir');
+    const claudeDir = join(home, '.claude');
+    const agyDir = join(home, '.gemini/antigravity-cli');
+    mkdirSync(binWithSpaces, { recursive: true });
+    mkdirSync(claudeDir, { recursive: true });
+    mkdirSync(agyDir, { recursive: true });
+
+    const installed = join(binWithSpaces, 'kraal-telemetry-statusline');
+    copyFileSync(statuslineScript, installed);
+    chmodSync(installed, 0o755);
+
+    writeFileSync(
+      join(claudeDir, 'settings.json'),
+      JSON.stringify({
+        statusLine: {
+          type: 'command',
+          command: '/bin/echo kraal-telemetry-statusline',
+        },
+      }),
+      'utf8',
+    );
+    writeFileSync(
+      join(agyDir, 'settings.json'),
+      JSON.stringify({
+        statusLine: {
+          type: 'command',
+          command: `'${installed}' agy`,
+          enabled: true,
+        },
+      }),
+      'utf8',
+    );
+
+    const hc = runLocalProbe({
+      HOME: home,
+      CLAUDE_CONFIG_DIR: claudeDir,
+      AGY_CONFIG_DIR: agyDir,
+    });
+    const res = await checkTelemetryCollector('node-1', hc);
+
+    expect(res.status).toBe('pass');
+    expect(res.value).toEqual({
+      configuredHarnesses: ['agy'],
+      harnesses: { claude: 'not_configured', agy: 'configured' },
+    });
+  });
 });

@@ -1,8 +1,9 @@
 import { Command, CommanderError, Option } from 'commander';
 
 import { createHcRunner } from '../hc/runner.js';
-import { startKraalMcpStdioServer } from '../mcp/index.js';
+import { startKraalMcpStdioServer } from '../mcp/server.js';
 import { runNodeChecks } from '../node/checks.js';
+import { DEFAULT_PER_NODE_TIMEOUT_MS } from '../node/fleet.js';
 import { exitCodeForReport, formatNodeCheckJson, formatNodeCheckTable } from '../node/format.js';
 import { getNodesStatus } from '../node/status.js';
 import {
@@ -10,7 +11,6 @@ import {
   formatNodesStatusJson,
   formatNodesStatusTable,
 } from '../node/status-format.js';
-import { DEFAULT_PER_NODE_TIMEOUT_MS } from '../node/status-types.js';
 import {
   exitCodeForAgentsStatus,
   formatAgentsStatusJson,
@@ -19,7 +19,11 @@ import {
 import { getAgentsStatus } from '../telemetry/sources/agents.js';
 import { TELEMETRY_DEFAULT_PER_NODE_TIMEOUT_MS } from '../telemetry/types.js';
 import { registerAgentCommand } from './commands/agent.js';
+import { defaultHostPrepareHandler } from './commands/host-prepare.js';
+import { registerHostCommand } from './commands/host.js';
 import { registerMcpCommand } from './commands/mcp.js';
+import { defaultNodeInitHandler } from './commands/node-init.js';
+import { defaultNodeSyncHandler } from './commands/node-sync.js';
 import { registerNodeCommand } from './commands/node.js';
 import type {
   AgentStatusHandler,
@@ -31,23 +35,6 @@ import type {
   NodeStatusHandler,
 } from './types.js';
 import { getPackageVersion } from './version.js';
-
-export type {
-  AgentStatusContext,
-  AgentStatusHandler,
-  AgentStatusOptions,
-  CliDeps,
-  CliIo,
-  CliRuntime,
-  McpContext,
-  McpHandler,
-  NodeCheckContext,
-  NodeCheckHandler,
-  NodeCheckOptions,
-  NodeStatusContext,
-  NodeStatusHandler,
-  NodeStatusOptions,
-} from './types.js';
 
 const defaultIo: CliIo = {
   stdout: (text: string) => {
@@ -139,13 +126,14 @@ export function createCliProgram(runtime: CliRuntime): Command {
     .allowExcessArguments(false)
     .addHelpText(
       'after',
-      '\nExamples:\n  kraalctl node check <node> [--json]\n  kraalctl node status [--json] [--timeout <ms>]\n  kraalctl agent status [--json] [--local] [--timeout <ms>]\n  kraalctl mcp\n',
+      '\nExamples:\n  kraalctl host prepare [--dry-run] [--apply] [--json]\n  kraalctl node check <node> [--json]\n  kraalctl node status [--json] [--timeout <ms>]\n  kraalctl node init <name> [--type <incus|native>] [--dry-run] [--apply] [--json]\n  kraalctl node sync [node] [--all] [--dry-run] [--apply] [--allow-idle-agents] [--json]\n  kraalctl agent status [--json] [--local] [--timeout <ms>]\n  kraalctl mcp\n',
     )
     .on('option:V', () => {
       runtime.io.stdout(`${runtime.version}\n`);
       throw new CommanderError(0, 'commander.version', runtime.version);
     });
 
+  registerHostCommand(program, runtime);
   registerNodeCommand(program, runtime);
   registerAgentCommand(program, runtime);
   registerMcpCommand(program, runtime);
@@ -161,6 +149,9 @@ export async function runCli(argv: readonly string[], deps: CliDeps = {}): Promi
   const nodeCheckHandler = deps.nodeCheckHandler ?? defaultNodeCheckHandler;
   const nodeStatusHandler = deps.nodeStatusHandler ?? defaultNodeStatusHandler;
   const agentStatusHandler = deps.agentStatusHandler ?? defaultAgentStatusHandler;
+  const hostPrepareHandler = deps.hostPrepareHandler ?? defaultHostPrepareHandler;
+  const nodeInitHandler = deps.nodeInitHandler ?? defaultNodeInitHandler;
+  const nodeSyncHandler = deps.nodeSyncHandler ?? defaultNodeSyncHandler;
   const mcpHandler = deps.mcpHandler ?? defaultMcpHandler;
 
   let exitCode = 0;
@@ -171,6 +162,9 @@ export async function runCli(argv: readonly string[], deps: CliDeps = {}): Promi
     nodeCheckHandler,
     nodeStatusHandler,
     agentStatusHandler,
+    hostPrepareHandler,
+    nodeInitHandler,
+    nodeSyncHandler,
     mcpHandler,
     setExitCode: (code: number) => {
       exitCode = code;

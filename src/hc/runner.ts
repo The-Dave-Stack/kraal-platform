@@ -76,10 +76,16 @@ function sanitizeLocalTimeoutMs(timeoutMs: number): number {
   return Math.min(MAX_LOCAL_TIMEOUT_MS, Math.max(MIN_LOCAL_TIMEOUT_MS, Math.round(timeoutMs)));
 }
 
+const VALID_NODE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+
+export function isValidNodeName(node: string): boolean {
+  return VALID_NODE_NAME_RE.test(node);
+}
+
 export function assertValidNodeName(node: string): void {
-  if (node.length === 0 || node.trim() !== node || /\s/.test(node) || node.startsWith('-')) {
+  if (!isValidNodeName(node)) {
     throw new Error(
-      `Invalid node name "${node}": must be non-empty, contain no whitespace, and not start with "-".`,
+      `Invalid node name "${node}": must match [A-Za-z0-9][A-Za-z0-9._-]* (no whitespace, leading "-", "@", or shell metacharacters).`,
     );
   }
 }

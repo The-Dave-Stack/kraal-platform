@@ -1,10 +1,7 @@
 import type { HcRunner } from '../hc/runner.js';
+import { DEFAULT_PER_NODE_TIMEOUT_MS, DEFAULT_TOTAL_TIMEOUT_MS } from '../node/fleet.js';
 import type { NodeRegistry } from '../node/registry.js';
-import {
-  DEFAULT_PER_NODE_TIMEOUT_MS,
-  DEFAULT_TOTAL_TIMEOUT_MS,
-  NODE_STATUS_ERROR_CODES,
-} from '../node/status-types.js';
+import { NODE_STATUS_ERROR_CODES } from '../node/status-types.js';
 
 export const TELEMETRY_SCHEMA_VERSION = '1' as const;
 

@@ -33,7 +33,7 @@ describe('core-first architectural boundaries (ESLint contract)', () => {
     {
       name: 'src/node importing src/mcp',
       filePath: 'src/node/synthetic-violation.ts',
-      code: "import { createKraalMcpServer } from '../mcp/index.js';\nexport const leaked = createKraalMcpServer;\n",
+      code: "import { createKraalMcpServer } from '../mcp/server.js';\nexport const leaked = createKraalMcpServer;\n",
       expectedRule: 'boundaries/dependencies',
     },
     {
@@ -129,7 +129,7 @@ describe('core-first architectural boundaries (ESLint contract)', () => {
     {
       name: 'src/telemetry importing src/mcp',
       filePath: 'src/telemetry/synthetic-violation.ts',
-      code: "import { createKraalMcpServer } from '../mcp/index.js';\nexport const leaked = createKraalMcpServer;\n",
+      code: "import { createKraalMcpServer } from '../mcp/server.js';\nexport const leaked = createKraalMcpServer;\n",
       expectedRule: 'boundaries/dependencies',
     },
     {
@@ -180,6 +180,66 @@ describe('core-first architectural boundaries (ESLint contract)', () => {
       code: "import { Command } from 'commander';\nexport const leaked = Command;\n",
       expectedRule: 'no-restricted-imports',
     },
+    {
+      name: 'root barrel file src/index.ts',
+      filePath: 'src/index.ts',
+      code: 'export const barrel = true;\n',
+      expectedRule: 'no-restricted-syntax',
+    },
+    {
+      name: 'nested barrel file src/tmp/index.ts',
+      filePath: 'src/tmp/index.ts',
+      code: 'export const barrel = true;\n',
+      expectedRule: 'no-restricted-syntax',
+    },
+    {
+      name: 'src/node wildcard re-export',
+      filePath: 'src/node/synthetic-violation.ts',
+      code: "export * from './reason-codes.js';\n",
+      expectedRule: 'no-restricted-syntax',
+    },
+    {
+      name: 'src/node named re-export',
+      filePath: 'src/node/synthetic-violation.ts',
+      code: "export { CHECK_REASON_CODES } from './reason-codes.js';\n",
+      expectedRule: 'no-restricted-syntax',
+    },
+    {
+      name: 'src/cli type re-export',
+      filePath: 'src/cli/synthetic-violation.ts',
+      code: "export type { CliIo } from './types.js';\n",
+      expectedRule: 'no-restricted-syntax',
+    },
+    {
+      name: 'src/node bare self-reference kraalctl',
+      filePath: 'src/node/synthetic-violation.ts',
+      code: "import { x } from 'kraalctl';\nexport const leaked = x;\n",
+      expectedRule: 'no-restricted-imports',
+    },
+    {
+      name: 'src/node bare self-reference kraal-platform',
+      filePath: 'src/node/synthetic-violation.ts',
+      code: "import { x } from 'kraal-platform';\nexport const leaked = x;\n",
+      expectedRule: 'no-restricted-imports',
+    },
+    {
+      name: 'src/cli subpath self-reference kraalctl/node',
+      filePath: 'src/cli/synthetic-violation.ts',
+      code: "import { x } from 'kraalctl/node';\nexport const leaked = x;\n",
+      expectedRule: 'no-restricted-imports',
+    },
+    {
+      name: 'src/node dynamic self-reference kraalctl',
+      filePath: 'src/node/synthetic-violation.ts',
+      code: "export const leaked = () => import('kraalctl');\n",
+      expectedRule: 'no-restricted-syntax',
+    },
+    {
+      name: 'src/cli dynamic self-reference kraal-platform',
+      filePath: 'src/cli/synthetic-violation.ts',
+      code: "export const leaked = () => import('kraal-platform');\n",
+      expectedRule: 'no-restricted-syntax',
+    },
   ])('rejects forbidden import: $name', async ({ filePath, code, expectedRule }) => {
     const [result] = await eslint.lintText(code, {
       filePath: resolve(repoRoot, filePath),
@@ -221,7 +281,7 @@ describe('core-first architectural boundaries (ESLint contract)', () => {
     {
       name: 'src/cli importing src/telemetry',
       filePath: 'src/cli/synthetic-valid-telemetry.ts',
-      code: "import { collectFleetTelemetry } from '../telemetry/index.js';\nexport const wired = collectFleetTelemetry;\n",
+      code: "import { collectFleetTelemetry } from '../telemetry/engine.js';\nexport const wired = collectFleetTelemetry;\n",
     },
     {
       name: 'src/mcp importing src/node, src/hc, src/telemetry, @modelcontextprotocol/server, and zod',
@@ -231,7 +291,7 @@ describe('core-first architectural boundaries (ESLint contract)', () => {
         "import { z } from 'zod';",
         "import { createHcRunner } from '../hc/runner.js';",
         "import { runNodeChecks } from '../node/checks.js';",
-        "import { collectFleetTelemetry } from '../telemetry/index.js';",
+        "import { collectFleetTelemetry } from '../telemetry/engine.js';",
         'export const wired = [McpServer, z, createHcRunner, runNodeChecks, collectFleetTelemetry];',
         '',
       ].join('\n'),

@@ -20,15 +20,16 @@ import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import { InMemoryTransport } from '@modelcontextprotocol/server';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
-import type { HcExecResult, HcRunner } from '../src/hc/index.js';
-import { createKraalMcpServer, MCP_TOOL_NAMES } from '../src/mcp/index.js';
-import type { NodeCheckReport, NodesStatusReport, NodesStatusResult } from '../src/node/index.js';
-import { getAgentsStatus } from '../src/telemetry/index.js';
+import type { HcExecResult, HcRunner } from '../src/hc/runner.js';
+import { createKraalMcpServer, MCP_TOOL_NAMES } from '../src/mcp/server.js';
+import type { NodeCheckReport } from '../src/node/check-types.js';
+import type { NodesStatusReport, NodesStatusResult } from '../src/node/status-types.js';
 import type {
   AgentsStatusReport,
   McpAgentsStatusReport,
   McpAgentsStatusResult,
-} from '../src/telemetry/index.js';
+} from '../src/telemetry/agents-types.js';
+import { getAgentsStatus } from '../src/telemetry/sources/agents.js';
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const binPath = resolve(repoRoot, 'dist/bin/kraalctl.js');

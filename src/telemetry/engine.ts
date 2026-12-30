@@ -1,9 +1,12 @@
 import { performance } from 'node:perf_hooks';
 
-import { detectHcError, parseMachineList } from '../hc/protocol.js';
-import type { HcMachine } from '../hc/protocol.js';
-import type { HcExecResult, HcRunner } from '../hc/runner.js';
-import { loadNodeRegistry, validateNodeRegistry } from '../node/registry.js';
+import type { HcRunner } from '../hc/runner.js';
+import {
+  OFFLINE_HC_STATES,
+  isAbortLikeError,
+  preflightFleet,
+  resolveTimeoutMs,
+} from '../node/fleet.js';
 import { sanitizeToken } from '../node/sanitize.js';
 import {
   TELEMETRY_DEFAULT_PER_NODE_TIMEOUT_MS,
@@ -22,37 +25,6 @@ import type {
   TelemetryResult,
   TelemetrySource,
 } from './types.js';
-
-const OFFLINE_HC_STATES = new Set([
-  'disconnected',
-  'offline',
-  'down',
-  'stopped',
-  'unreachable',
-  'error',
-  'failed',
-]);
-
-function resolveTimeoutMs(value: number | undefined, fallback: number): number {
-  if (value === undefined || !Number.isFinite(value) || value <= 0) {
-    return fallback;
-  }
-  return Math.max(1, Math.round(value));
-}
-
-function isMissingHcBinary(res: HcExecResult): boolean {
-  return res.exitCode === 127 || /\bENOENT\b/.test(res.stderr);
-}
-
-function isAbortLikeError(err: unknown, signal: AbortSignal): boolean {
-  if (signal.aborted) {
-    return true;
-  }
-  if (err instanceof Error) {
-    return err.name === 'AbortError' || (err as NodeJS.ErrnoException).code === 'ABORT_ERR';
-  }
-  return false;
-}
 
 function buildErrorResult(
   sourceId: string,
@@ -230,101 +202,23 @@ export async function collectFleetTelemetry<TData>(
       };
     }
 
-    const registryResult =
-      options.registry !== undefined
-        ? validateNodeRegistry(options.registry)
-        : await loadNodeRegistry(
-            options.nodesFile !== undefined ? { nodesFile: options.nodesFile } : {},
-          );
-    if (!registryResult.ok) {
+    const preflight = await preflightFleet(hc, {
+      ...(options.registry !== undefined ? { registry: options.registry } : {}),
+      ...(options.nodesFile !== undefined ? { nodesFile: options.nodesFile } : {}),
+      timeoutMs: totalTimeoutMs,
+      signal: totalController.signal,
+    });
+    if (!preflight.ok) {
       return buildErrorResult(
         source.id,
-        registryResult.error.code,
-        registryResult.error.message,
+        preflight.error.code,
+        preflight.error.message,
         checkedAt,
         startedAt,
       );
     }
 
-    const registeredNodes = registryResult.registry.nodes;
-
-    let lsRes: HcExecResult;
-    try {
-      lsRes = await hc.machineLs({
-        timeoutMs: totalTimeoutMs,
-        signal: totalController.signal,
-      });
-    } catch (err) {
-      if (isAbortLikeError(err, totalController.signal)) {
-        return buildErrorResult(
-          source.id,
-          TELEMETRY_ERROR_CODES.STATUS_TIMEOUT,
-          'Timed out while listing nodes via hc.',
-          checkedAt,
-          startedAt,
-        );
-      }
-      return buildErrorResult(
-        source.id,
-        TELEMETRY_ERROR_CODES.HC_EXEC_FAILED,
-        'Failed to invoke hc machine ls.',
-        checkedAt,
-        startedAt,
-      );
-    }
-
-    if (lsRes.timedOut || lsRes.aborted || totalController.signal.aborted) {
-      return buildErrorResult(
-        source.id,
-        TELEMETRY_ERROR_CODES.STATUS_TIMEOUT,
-        'Timed out while listing nodes via hc.',
-        checkedAt,
-        startedAt,
-      );
-    }
-
-    if (isMissingHcBinary(lsRes)) {
-      return buildErrorResult(
-        source.id,
-        TELEMETRY_ERROR_CODES.HC_MISSING,
-        'The hc binary is not installed or not found on PATH.',
-        checkedAt,
-        startedAt,
-      );
-    }
-
-    const hcErr = detectHcError(lsRes);
-    if (hcErr) {
-      const safeKind = sanitizeToken(hcErr.kind) ?? 'unknown_error';
-      return buildErrorResult(
-        source.id,
-        TELEMETRY_ERROR_CODES.HC_ERROR_PAYLOAD,
-        `hc returned an error payload (${safeKind}).`,
-        checkedAt,
-        startedAt,
-      );
-    }
-
-    if (lsRes.exitCode !== 0) {
-      return buildErrorResult(
-        source.id,
-        TELEMETRY_ERROR_CODES.HC_EXEC_FAILED,
-        `hc machine ls failed with exit code ${lsRes.exitCode}.`,
-        checkedAt,
-        startedAt,
-      );
-    }
-
-    const parsed = parseMachineList(lsRes.stdout);
-    if (!parsed.ok) {
-      return buildErrorResult(
-        source.id,
-        TELEMETRY_ERROR_CODES.HC_INVALID_OUTPUT,
-        'Failed to parse JSON output from hc machine ls.',
-        checkedAt,
-        startedAt,
-      );
-    }
+    const { registeredNodes, hcMachinesByName } = preflight;
 
     if (registeredNodes.length === 0) {
       return {
@@ -335,13 +229,6 @@ export async function collectFleetTelemetry<TData>(
         source: source.id,
         nodes: [],
       };
-    }
-
-    const hcMachinesByName = new Map<string, HcMachine>();
-    for (const machine of parsed.machines) {
-      if (typeof machine.name === 'string' && machine.name.length > 0) {
-        hcMachinesByName.set(machine.name, machine);
-      }
     }
 
     const nodes = await Promise.all(

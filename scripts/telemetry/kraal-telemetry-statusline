@@ -8,6 +8,13 @@
 # 3. With no previous status line, prints a minimal one (needs jq; prints nothing without it).
 set -uo pipefail
 
+case "${1:-}" in
+  --version|-v)
+    printf 'v0.1.0\n'
+    exit 0
+    ;;
+esac
+
 engine="${1:-}"
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 chain_file="${XDG_CONFIG_HOME:-$HOME/.config}/kraal/telemetry/chain.${engine}"

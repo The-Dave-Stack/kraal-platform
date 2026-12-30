@@ -1,0 +1,119 @@
+#!/usr/bin/env bash
+# Fail-safe, PID-reuse-proof garbage collector for closed-terminal agent telemetry files.
+# Scans ${XDG_STATE_HOME:-$HOME/.local/state}/kraal/telemetry/agents/*.json and prunes a file
+# ONLY when both:
+#   1. Its terminal is not live in `hc ls --json` (and is not $HC_TERMINAL_ID), AND
+#   2. /proc/<pid> proves the original process is gone (missing /proc/<pid>, or /proc/<pid>/stat
+#      field 22 start ticks differ from recorded pidStartTicks/pidStartTime).
+# On ANY uncertainty (missing hc, invalid JSON, unreadable /proc, missing/malformed fields),
+# the file is KEPT and the script exits 0.
+set -uo pipefail
+
+dir="${XDG_STATE_HOME:-$HOME/.local/state}/kraal/telemetry/agents"
+[ -d "$dir" ] || exit 0
+
+proc_dir="${KRAAL_PROC_DIR:-/proc}"
+[ -d "$proc_dir" ] && [ -r "$proc_dir" ] || exit 0
+
+command -v jq >/dev/null 2>&1 || exit 0
+
+hc_bin="${KRAAL_HC_BIN:-hc}"
+command -v "$hc_bin" >/dev/null 2>&1 || exit 0
+
+if command -v timeout >/dev/null 2>&1; then
+  hc_json="$(timeout 2s "$hc_bin" ls --json 2>/dev/null)" || exit 0
+else
+  hc_json="$("$hc_bin" ls --json 2>/dev/null)" || exit 0
+fi
+[ -n "$hc_json" ] || exit 0
+
+live_ids="$(printf '%s' "$hc_json" | jq -r '
+  if type == "array" then .
+  elif type == "object" and (.terminals | type) == "array" then .terminals
+  else error("invalid hc ls --json payload")
+  end
+  | .[]
+  | select(type == "object")
+  | select((.state // "live") == "live")
+  | (.address // .id // .terminal // empty)
+  | select(type == "string" and length > 0)
+' 2>/dev/null)" || exit 0
+
+declare -A live_set=()
+while IFS= read -r tid; do
+  [ -n "$tid" ] && live_set["$tid"]=1
+done <<< "$live_ids"
+
+self_tid="${HC_TERMINAL_ID:-}"
+min_age_secs="${KRAAL_GC_MIN_AGE_SECS:-0}"
+[[ "$min_age_secs" =~ ^[0-9]+$ ]] || min_age_secs=0
+now_epoch="$(date +%s 2>/dev/null || printf '0')"
+
+shopt -s nullglob
+for f in "$dir"/*.json; do
+  [ -f "$f" ] && [ -r "$f" ] || continue
+
+  base="$(basename "$f")"
+  if [ -n "$self_tid" ] && [ "$base" = "${self_tid}.json" ]; then
+    continue
+  fi
+
+  if [ "$min_age_secs" -gt 0 ]; then
+    file_mtime="$(stat -c '%Y' "$f" 2>/dev/null || stat -f '%m' "$f" 2>/dev/null || true)"
+    [[ "$file_mtime" =~ ^[0-9]+$ ]] || continue
+    if [ "$now_epoch" -le 0 ] || [ $((now_epoch - file_mtime)) -lt "$min_age_secs" ]; then
+      continue
+    fi
+  fi
+
+  parsed="$(jq -r '
+    if type != "object" then empty
+    else
+      (.terminal // "") as $t
+      | (.pid // null) as $p
+      | (.pidStartTicks // .pidStartTime // null) as $s
+      | if ($t | type) == "string" and ($t | length) > 0
+           and ($p | type) == "number" and ($p > 0) and (($p | floor) == $p)
+           and ($s | type) == "number" and ($s > 0) and (($s | floor) == $s)
+        then "\($t)\t\($p)\t\($s)"
+        else empty
+        end
+    end
+  ' "$f" 2>/dev/null)" || continue
+  [ -n "$parsed" ] || continue
+
+  IFS=$'\t' read -r term pid start_ticks <<< "$parsed"
+  [ -n "$term" ] || continue
+  [[ "$pid" =~ ^[0-9]+$ ]] || continue
+  [[ "$start_ticks" =~ ^[0-9]+$ ]] || continue
+
+  if [ -n "$self_tid" ] && [ "$term" = "$self_tid" ]; then
+    continue
+  fi
+  if [ -n "${live_set[$term]+x}" ]; then
+    continue
+  fi
+
+  if [ ! -e "$proc_dir/$pid" ]; then
+    if [ -d "$proc_dir" ] && [ -r "$proc_dir" ]; then
+      rm -f "$f" 2>/dev/null || true
+    fi
+    continue
+  fi
+
+  if [ -r "$proc_dir/$pid/stat" ]; then
+    stat_line="$(< "$proc_dir/$pid/stat")" 2>/dev/null || continue
+    case "$stat_line" in
+      *") "*) after_comm="${stat_line##*) }" ;;
+      *) continue ;;
+    esac
+    read -r -a stat_fields <<< "$after_comm"
+    cur_ticks="${stat_fields[19]:-}"
+    [[ "$cur_ticks" =~ ^[0-9]+$ ]] || continue
+    if [ "$cur_ticks" != "$start_ticks" ]; then
+      rm -f "$f" 2>/dev/null || true
+    fi
+  fi
+done
+
+exit 0
