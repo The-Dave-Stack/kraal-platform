@@ -149,6 +149,11 @@ export function defaultLocalCommandRunner(
       resolve(result);
     };
 
+    const formatTimeoutStderr = (stderr: string): string => {
+      const timeoutMessage = `Command timed out after ${timeout}ms`;
+      return stderr.trim().length > 0 ? `${stderr.trimEnd()}\n${timeoutMessage}` : timeoutMessage;
+    };
+
     child.stdout?.on('data', (chunk: Buffer) => {
       stdoutBytes = appendBoundedChunk(stdoutChunks, stdoutBytes, chunk);
     });
@@ -172,7 +177,7 @@ export function defaultLocalCommandRunner(
             const stderr = Buffer.concat(stderrChunks).toString('utf8');
             settle({
               stdout,
-              stderr: stderr || `Command timed out after ${timeout}ms`,
+              stderr: formatTimeoutStderr(stderr),
               exitCode: 124,
             });
           }, LOCAL_COMMAND_POST_SIGKILL_SETTLE_MS);
@@ -200,7 +205,7 @@ export function defaultLocalCommandRunner(
       if (timedOut) {
         settle({
           stdout,
-          stderr: stderr || `Command timed out after ${timeout}ms`,
+          stderr: formatTimeoutStderr(stderr),
           exitCode: 124,
         });
         return;

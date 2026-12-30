@@ -570,18 +570,36 @@ export async function runNodeInit(options: NodeInitRunOptions): Promise<NodeInit
 
   const executableSteps: ExecutableNodeInitStep[] = [];
 
+  const MAX_RUN_CMD_STDERR_CHARS = 2_000;
+  const MAX_RUN_CMD_STDOUT_TAIL_CHARS = 1_000;
+  const boundTail = (text: string, maxChars: number): string =>
+    text.length > maxChars ? `...${text.slice(-maxChars)}` : text;
+
   const runCmd = async (
     command: string,
     args: readonly string[],
     timeoutMs: number = NODE_INIT_TIMEOUTS.probe,
   ): Promise<{ ok: boolean; error?: string }> => {
+    const startedAt = Date.now();
     const res = await runner(command, args, { timeoutMs });
     if (res.exitCode === 0) {
       return { ok: true };
     }
+    const elapsedMs = Math.max(0, Date.now() - startedAt);
+    const trimmedStderr = res.stderr.trim();
+    const trimmedStdout = res.stdout.trim();
+    const parts: string[] = [`exit=${res.exitCode}, duration=${elapsedMs}ms`];
+    if (trimmedStderr.length > 0) {
+      parts.push(`stderr: ${boundTail(redactSecrets(trimmedStderr), MAX_RUN_CMD_STDERR_CHARS)}`);
+    }
+    if (trimmedStdout.length > 0 && trimmedStdout !== trimmedStderr) {
+      parts.push(
+        `stdout tail: ${boundTail(redactSecrets(trimmedStdout), MAX_RUN_CMD_STDOUT_TAIL_CHARS)}`,
+      );
+    }
     return {
       ok: false,
-      error: redactSecrets(res.stderr.trim() || res.stdout.trim() || `exit ${res.exitCode}`),
+      error: parts.join(' | '),
     };
   };
 
@@ -860,7 +878,7 @@ export async function runNodeInit(options: NodeInitRunOptions): Promise<NodeInit
     const sshConfBackupPrefix = existingState.sshConfExists
       ? 'cp -p /etc/ssh/sshd_config.d/99-kraal.conf /etc/ssh/sshd_config.d/.99-kraal.conf.kraal-bak && '
       : '';
-    const sshHardeningCmd = `${sshConfBackupPrefix}apt-get update && apt-get install -y openssh-server git gh jq curl build-essential ca-certificates gnupg unzip && printf 'PasswordAuthentication no\\nKbdInteractiveAuthentication no\\nPermitRootLogin no\\nPubkeyAuthentication yes\\n' > /etc/ssh/sshd_config.d/99-kraal.conf && ${sshReloadCmd}`;
+    const sshHardeningCmd = `${sshConfBackupPrefix}echo '[ssh-hardening] 1/4 apt-get update' && DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get -o DPkg::Lock::Timeout=120 update </dev/null && echo '[ssh-hardening] 2/4 apt-get install' && DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get install -y -o DPkg::Lock::Timeout=120 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold openssh-server git gh jq curl build-essential ca-certificates gnupg unzip </dev/null && echo '[ssh-hardening] 3/4 write 99-kraal.conf' && printf 'PasswordAuthentication no\\nKbdInteractiveAuthentication no\\nPermitRootLogin no\\nPubkeyAuthentication yes\\n' > /etc/ssh/sshd_config.d/99-kraal.conf && echo '[ssh-hardening] 4/4 reload ssh' && ${sshReloadCmd}`;
     const sshHardeningRollbackCmd = existingState.sshConfExists
       ? `mv -f /etc/ssh/sshd_config.d/.99-kraal.conf.kraal-bak /etc/ssh/sshd_config.d/99-kraal.conf && ${sshReloadCmd}`
       : 'rm -f /etc/ssh/sshd_config.d/99-kraal.conf';

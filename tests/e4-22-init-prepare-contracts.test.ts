@@ -1681,6 +1681,28 @@ exit 0
       expect(elapsedMs).toBeLessThan(3_000);
     });
 
+    it('preserves captured stderr alongside timeout message when a child writes to stderr before timing out', async () => {
+      const res = await defaultLocalCommandRunner(
+        'sh',
+        ['-c', 'printf "dpkg-preconfigure: unable to re-open stdin\\n" >&2; sleep 5'],
+        { timeoutMs: 200 },
+      );
+
+      expect(res.exitCode).toBe(124);
+      expect(res.stderr).toBe(
+        'dpkg-preconfigure: unable to re-open stdin\nCommand timed out after 200ms',
+      );
+
+      const whitespaceOnly = await defaultLocalCommandRunner(
+        'sh',
+        ['-c', 'printf "   \\n" >&2; sleep 5'],
+        { timeoutMs: 200 },
+      );
+
+      expect(whitespaceOnly.exitCode).toBe(124);
+      expect(whitespaceOnly.stderr).toBe('Command timed out after 200ms');
+    });
+
     it('resolves with exitCode 127 when the binary does not exist (ENOENT)', async () => {
       const res = await defaultLocalCommandRunner('kraal-nonexistent-binary-e4-16', [], {
         timeoutMs: 3_000,

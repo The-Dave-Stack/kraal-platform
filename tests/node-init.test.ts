@@ -461,4 +461,107 @@ describe('node init (E4-06, E4-07, E4-08)', () => {
     expect(badTypeOut).not.toContain('192.168.77.88');
     expect(badTypeOut).not.toContain('alice@');
   });
+
+  it('runs non-interactive lock-safe apt-get with stage markers in ssh-hardening for both plan display and incus exec args', async () => {
+    const { runner, calls } = createMockRunner();
+    const result = await runNodeInit({
+      node: 'kraal-vm-apt',
+      type: 'incus',
+      apply: true,
+      nodesFile,
+      sshPubkey: sshPubkeyPath,
+      runner,
+    });
+
+    expect(result.ok).toBe(true);
+
+    const expectedSnippets = [
+      "echo '[ssh-hardening] 1/4 apt-get update'",
+      'DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get -o DPkg::Lock::Timeout=120 update </dev/null',
+      "echo '[ssh-hardening] 2/4 apt-get install'",
+      'DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get install -y -o DPkg::Lock::Timeout=120 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold openssh-server git gh jq curl build-essential ca-certificates gnupg unzip </dev/null',
+      "echo '[ssh-hardening] 3/4 write 99-kraal.conf'",
+      "echo '[ssh-hardening] 4/4 reload ssh'",
+    ];
+
+    const sshHardeningStep = result.steps.find((s) => s.id === 'ssh-hardening');
+    expect(sshHardeningStep).toBeDefined();
+    for (const snippet of expectedSnippets) {
+      expect(sshHardeningStep?.command).toContain(snippet);
+    }
+
+    const execCall = calls.find(
+      (c) =>
+        c.command === 'incus' &&
+        c.args[0] === 'exec' &&
+        c.args[1] === 'kraal-vm-apt' &&
+        c.args[3] === 'sh' &&
+        c.args[4] === '-c' &&
+        c.args[5]?.includes('/etc/ssh/sshd_config.d/99-kraal.conf'),
+    );
+    expect(execCall).toBeDefined();
+    const script = execCall!.args[5]!;
+    for (const snippet of expectedSnippets) {
+      expect(script).toContain(snippet);
+    }
+    expect(script).not.toContain('"');
+    expect(sshHardeningStep?.command).toBe(`incus exec kraal-vm-apt -- sh -c "${script}"`);
+  });
+
+  it('includes stderr, bounded redacted stdout tail, exit code, and elapsed duration when a node init step fails', async () => {
+    const longPrefix = 'A'.repeat(1_500);
+    const runner: LocalCommandRunner = async (command, args) => {
+      if (command === 'incus' && args[0] === '--version') {
+        return { stdout: '6.8\n', stderr: '', exitCode: 0 };
+      }
+      if (command === 'hc' && args[0] === 'machine' && args[1] === 'ls') {
+        return { stdout: '[]\n', stderr: '', exitCode: 0 };
+      }
+      if (command === 'incus' && args[0] === 'info') {
+        return { stdout: '', stderr: 'Error: Instance not found', exitCode: 1 };
+      }
+      if (
+        command === 'incus' &&
+        args[0] === 'exec' &&
+        args[5]?.includes('/etc/ssh/sshd_config.d/99-kraal.conf')
+      ) {
+        await new Promise((r) => setTimeout(r, 15));
+        return {
+          stdout: `${longPrefix}\n[ssh-hardening] 2/4 apt-get install\nsecret token ghp_1234567890abcdefghij\n`,
+          stderr: 'dpkg-preconfigure: unable to re-open stdin\nCommand timed out after 600000ms\n',
+          exitCode: 124,
+        };
+      }
+      return { stdout: '', stderr: '', exitCode: 0 };
+    };
+
+    const result = await runNodeInit({
+      node: 'kraal-vm-diag',
+      type: 'incus',
+      apply: true,
+      nodesFile,
+      sshPubkey: sshPubkeyPath,
+      runner,
+    });
+
+    expect(result.ok).toBe(false);
+    expect(result.error?.code).toBe('APPLY_FAILED');
+
+    const failedStep = result.steps.find((s) => s.id === 'ssh-hardening');
+    expect(failedStep?.status).toBe('failed');
+    const detail = failedStep?.details?.join('\n') ?? '';
+    const errMsg = result.error?.message ?? '';
+
+    for (const text of [detail, errMsg]) {
+      expect(text).toContain('exit=124');
+      expect(text).toMatch(/duration=\d+ms/);
+      expect(text).toContain('dpkg-preconfigure: unable to re-open stdin');
+      expect(text).toContain('Command timed out after 600000ms');
+      expect(text).toContain('[ssh-hardening] 2/4 apt-get install');
+      expect(text).toContain('[REDACTED_TOKEN]');
+      expect(text).not.toContain('ghp_1234567890abcdefghij');
+      expect(text).toContain('stdout tail: ...');
+    }
+    expect(detail.length).toBeLessThan(1_500);
+  });
 });
