@@ -1,4 +1,5 @@
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { spawnSync } from 'node:child_process';
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -363,6 +364,16 @@ describe('node init (E4-06, E4-07, E4-08)', () => {
     );
     expect(sshVerifyCall).toBeDefined();
     expect(sshVerifyCall?.args[1]).toContain('test -f /etc/ssh/sshd_config.d/99-kraal.conf');
+    for (const directive of [
+      "sshd -T | grep -Fxiq 'passwordauthentication no'",
+      "sshd -T | grep -Fxiq 'kbdinteractiveauthentication no'",
+      "sshd -T | grep -Fxiq 'permitrootlogin no'",
+      "sshd -T | grep -Fxiq 'pubkeyauthentication yes'",
+      "sshd -T | grep -Fxiq 'usepam yes'",
+    ]) {
+      expect(verifyStep.command).toContain(directive);
+      expect(sshVerifyCall?.args[1]).toContain(directive);
+    }
     expect(verifyStep.command).toBe(`ssh native-box-2 "${sshVerifyCall?.args[1]}"`);
   });
 
@@ -460,5 +471,274 @@ describe('node init (E4-06, E4-07, E4-08)', () => {
     const badTypeOut = formatNodeInitJson(badTypeRes) + formatNodeInitHuman(badTypeRes);
     expect(badTypeOut).not.toContain('192.168.77.88');
     expect(badTypeOut).not.toContain('alice@');
+  });
+
+  it('runs non-interactive lock-safe apt-get with stage markers in ssh-hardening for both plan display and incus exec args', async () => {
+    const { runner, calls } = createMockRunner();
+    const result = await runNodeInit({
+      node: 'kraal-vm-apt',
+      type: 'incus',
+      apply: true,
+      nodesFile,
+      sshPubkey: sshPubkeyPath,
+      runner,
+    });
+
+    expect(result.ok).toBe(true);
+
+    const expectedSnippets = [
+      "echo '[ssh-hardening] 1/5 apt-get update'",
+      'DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get -o DPkg::Lock::Timeout=120 update </dev/null',
+      "echo '[ssh-hardening] 2/5 apt-get install'",
+      'DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a UCF_FORCE_CONFFNEW=1 apt-get install -y -o DPkg::Lock::Timeout=120 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold openssh-server git gh jq curl build-essential ca-certificates gnupg unzip </dev/null',
+      "echo '[ssh-hardening] 3/5 write 99-kraal.conf'",
+      'UsePAM yes\\n',
+      "grep -Eq '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\\.d/\\*\\.conf' /etc/ssh/sshd_config",
+      'cp -p /etc/ssh/sshd_config /etc/ssh/sshd_config.kraal-bak',
+      "printf 'Include /etc/ssh/sshd_config.d/*.conf\\n'",
+      "echo '[ssh-hardening] 4/5 reload ssh' && sshd -t && ",
+      "echo '[ssh-hardening] 5/5 verify sshd -T'",
+      "sshd -T | grep -Fxiq 'passwordauthentication no'",
+      "sshd -T | grep -Fxiq 'kbdinteractiveauthentication no'",
+      "sshd -T | grep -Fxiq 'permitrootlogin no'",
+      "sshd -T | grep -Fxiq 'pubkeyauthentication yes'",
+      "sshd -T | grep -Fxiq 'usepam yes'",
+    ];
+
+    const sshHardeningStep = result.steps.find((s) => s.id === 'ssh-hardening');
+    expect(sshHardeningStep).toBeDefined();
+    for (const snippet of expectedSnippets) {
+      expect(sshHardeningStep?.command).toContain(snippet);
+    }
+    expect(sshHardeningStep?.rollbackCommand).toContain(
+      '(! test -f /etc/ssh/sshd_config.kraal-bak || mv -f /etc/ssh/sshd_config.kraal-bak /etc/ssh/sshd_config)',
+    );
+
+    const execCall = calls.find(
+      (c) =>
+        c.command === 'incus' &&
+        c.args[0] === 'exec' &&
+        c.args[1] === 'kraal-vm-apt' &&
+        c.args[3] === 'sh' &&
+        c.args[4] === '-c' &&
+        c.args[5]?.includes('/etc/ssh/sshd_config.d/99-kraal.conf'),
+    );
+    expect(execCall).toBeDefined();
+    const script = execCall!.args[5]!;
+    for (const snippet of expectedSnippets) {
+      expect(script).toContain(snippet);
+    }
+    expect(script).not.toContain('"');
+    expect(sshHardeningStep?.command).toBe(`incus exec kraal-vm-apt -- sh -c "${script}"`);
+  });
+
+  it('includes stderr, bounded redacted stdout tail, exit code, and elapsed duration when a node init step fails', async () => {
+    const longPrefix = 'A'.repeat(1_500);
+    const runner: LocalCommandRunner = async (command, args) => {
+      if (command === 'incus' && args[0] === '--version') {
+        return { stdout: '6.8\n', stderr: '', exitCode: 0 };
+      }
+      if (command === 'hc' && args[0] === 'machine' && args[1] === 'ls') {
+        return { stdout: '[]\n', stderr: '', exitCode: 0 };
+      }
+      if (command === 'incus' && args[0] === 'info') {
+        return { stdout: '', stderr: 'Error: Instance not found', exitCode: 1 };
+      }
+      if (
+        command === 'incus' &&
+        args[0] === 'exec' &&
+        args[5]?.includes('/etc/ssh/sshd_config.d/99-kraal.conf')
+      ) {
+        await new Promise((r) => setTimeout(r, 15));
+        return {
+          stdout: `${longPrefix}\n[ssh-hardening] 2/5 apt-get install\nsecret token ghp_1234567890abcdefghij\n`,
+          stderr: 'dpkg-preconfigure: unable to re-open stdin\nCommand timed out after 600000ms\n',
+          exitCode: 124,
+        };
+      }
+      return { stdout: '', stderr: '', exitCode: 0 };
+    };
+
+    const result = await runNodeInit({
+      node: 'kraal-vm-diag',
+      type: 'incus',
+      apply: true,
+      nodesFile,
+      sshPubkey: sshPubkeyPath,
+      runner,
+    });
+
+    expect(result.ok).toBe(false);
+    expect(result.error?.code).toBe('APPLY_FAILED');
+
+    const failedStep = result.steps.find((s) => s.id === 'ssh-hardening');
+    expect(failedStep?.status).toBe('failed');
+    const detail = failedStep?.details?.join('\n') ?? '';
+    const errMsg = result.error?.message ?? '';
+
+    for (const text of [detail, errMsg]) {
+      expect(text).toContain('exit=124');
+      expect(text).toMatch(/duration=\d+ms/);
+      expect(text).toContain('dpkg-preconfigure: unable to re-open stdin');
+      expect(text).toContain('Command timed out after 600000ms');
+      expect(text).toContain('[ssh-hardening] 2/5 apt-get install');
+      expect(text).toContain('[REDACTED_TOKEN]');
+      expect(text).not.toContain('ghp_1234567890abcdefghij');
+      expect(text).toContain('stdout tail: ...');
+    }
+    expect(detail.length).toBeLessThan(1_500);
+  });
+
+  it('repairs 1-line sshd_config missing Include, restores backup on rollback, and probes sshd -T for all 5 effective directives', async () => {
+    let capturedProbeScript = '';
+    let capturedSshHardeningScript = '';
+    let capturedRollbackScript = '';
+
+    const runner: LocalCommandRunner = async (command, args) => {
+      if (command === 'incus' && args[0] === '--version') {
+        return { stdout: '6.8\n', stderr: '', exitCode: 0 };
+      }
+      if (command === 'hc' && args[0] === 'machine' && args[1] === 'ls') {
+        return { stdout: '[]\n', stderr: '', exitCode: 0 };
+      }
+      if (command === 'incus' && args[0] === 'info') {
+        return { stdout: 'Name: vm-1line\nStatus: RUNNING\n', stderr: '', exitCode: 0 };
+      }
+      if (command === 'incus' && args[0] === 'exec' && args[5]?.includes('SSH_HARDENED=1')) {
+        capturedProbeScript = args[5];
+        // Simulate existing VM where 99-kraal.conf exists on disk but sshd -T does NOT reflect it
+        return { stdout: 'SSH_CONF_EXISTS=1\n', stderr: '', exitCode: 0 };
+      }
+      if (
+        command === 'incus' &&
+        args[0] === 'exec' &&
+        args[5]?.includes('[ssh-hardening] 3/5 write 99-kraal.conf')
+      ) {
+        capturedSshHardeningScript = args[5];
+        return { stdout: '', stderr: '', exitCode: 0 };
+      }
+      if (command === 'incus' && args[0] === 'exec' && args[5]?.includes('sshd_config.kraal-bak')) {
+        capturedRollbackScript = args[5];
+        return { stdout: '', stderr: '', exitCode: 0 };
+      }
+      if (command === 'incus' && args[0] === 'exec' && args[5]?.includes('usermod')) {
+        return { stdout: '', stderr: 'trigger rollback', exitCode: 1 };
+      }
+      return { stdout: '', stderr: '', exitCode: 0 };
+    };
+
+    const res = await runNodeInit({
+      node: 'vm-1line',
+      type: 'incus',
+      apply: true,
+      nodesFile,
+      sshPubkey: sshPubkeyPath,
+      runner,
+    });
+
+    expect(res.ok).toBe(false);
+    expect(res.steps.find((s) => s.id === 'ssh-hardening')?.status).toBe('applied');
+    expect(capturedProbeScript).toContain('sshd -T');
+    expect(capturedSshHardeningScript).toContain('sshd_config.kraal-bak');
+    expect(capturedRollbackScript).toContain('sshd_config.kraal-bak');
+    expect(capturedRollbackScript).not.toContain('"');
+
+    // Execute the exact Include guard + rollback shell snippets against a real 1-line sshd_config
+    const sshDir = join(tempDir, 'etc-ssh');
+    await mkdir(sshDir, { recursive: true });
+    const fakeSshdConfig = join(sshDir, 'sshd_config');
+    const fakeSshdConfigBak = `${fakeSshdConfig}.kraal-bak`;
+    await writeFile(fakeSshdConfig, 'PasswordAuthentication no\n', 'utf8');
+
+    const includeMatch = capturedSshHardeningScript.match(
+      /\(grep -Eq '[^']+' \/etc\/ssh\/sshd_config \|\| \{[^}]+\}\)/,
+    );
+    expect(includeMatch).not.toBeNull();
+    const includeSnippet = includeMatch![0]
+      .replaceAll('/etc/ssh/sshd_config.kraal-bak', fakeSshdConfigBak)
+      .replace(/ \/etc\/ssh\/sshd_config(?=[ ;)])/g, ` ${fakeSshdConfig}`);
+
+    const firstApply = spawnSync('sh', ['-c', includeSnippet], { encoding: 'utf8' });
+    expect(firstApply.status).toBe(0);
+    expect(await readFile(fakeSshdConfigBak, 'utf8')).toBe('PasswordAuthentication no\n');
+    expect(await readFile(fakeSshdConfig, 'utf8')).toBe(
+      'Include /etc/ssh/sshd_config.d/*.conf\nPasswordAuthentication no\n',
+    );
+
+    // Second run must be idempotent (no duplicate Include line)
+    const secondApply = spawnSync('sh', ['-c', includeSnippet], { encoding: 'utf8' });
+    expect(secondApply.status).toBe(0);
+    expect(await readFile(fakeSshdConfig, 'utf8')).toBe(
+      'Include /etc/ssh/sshd_config.d/*.conf\nPasswordAuthentication no\n',
+    );
+
+    // Rollback snippet must restore the original 1-line file and remove the backup
+    const restoreMatch = capturedRollbackScript.match(
+      /\(! test -f \/etc\/ssh\/sshd_config\.kraal-bak \|\| mv -f \/etc\/ssh\/sshd_config\.kraal-bak \/etc\/ssh\/sshd_config\)/,
+    );
+    expect(restoreMatch).not.toBeNull();
+    const restoreSnippet = restoreMatch![0]
+      .replaceAll('/etc/ssh/sshd_config.kraal-bak', fakeSshdConfigBak)
+      .replaceAll(' /etc/ssh/sshd_config)', ` ${fakeSshdConfig})`);
+    const restoreRun = spawnSync('sh', ['-c', restoreSnippet], { encoding: 'utf8' });
+    expect(restoreRun.status).toBe(0);
+    expect(await readFile(fakeSshdConfig, 'utf8')).toBe('PasswordAuthentication no\n');
+
+    // Execute NODE_STATE_PROBE_SCRIPT SSH section against stub sshd to prove 99-kraal.conf alone is not enough
+    const fakeDropIn = join(sshDir, '99-kraal.conf');
+    await writeFile(
+      fakeDropIn,
+      'PasswordAuthentication no\nKbdInteractiveAuthentication no\nPermitRootLogin no\nPubkeyAuthentication yes\nUsePAM yes\n',
+      'utf8',
+    );
+    const fakeBinDir = join(tempDir, 'fake-sshd-bin');
+    await mkdir(fakeBinDir, { recursive: true });
+    const fakeSshd = join(fakeBinDir, 'sshd');
+    const probeSshOnly = capturedProbeScript
+      .split('KRAAL_PW=')[0]!
+      .replaceAll('/etc/ssh/sshd_config.d/99-kraal.conf', fakeDropIn);
+
+    // Case A: omitting any single effective directive from sshd -T (e.g. 1-line sshd_config ignoring 99-kraal.conf) -> SSH_HARDENED NOT set
+    const effectiveDirectives = [
+      'passwordauthentication no',
+      'kbdinteractiveauthentication no',
+      'permitrootlogin no',
+      'pubkeyauthentication yes',
+      'usepam yes',
+    ];
+    for (const omitted of effectiveDirectives) {
+      const partialLines = effectiveDirectives.filter((d) => d !== omitted).join('\\n');
+      await writeFile(fakeSshd, `#!/usr/bin/env sh\nprintf "${partialLines}\\n"\n`, 'utf8');
+      await chmod(fakeSshd, 0o755);
+      const probePartial = spawnSync('sh', ['-c', probeSshOnly], {
+        encoding: 'utf8',
+        env: { ...process.env, PATH: `${fakeBinDir}:${process.env['PATH'] ?? ''}` },
+      });
+      expect(probePartial.status).toBe(0);
+      expect(probePartial.stdout).toContain('SSH_CONF_EXISTS=1');
+      expect(probePartial.stdout).not.toContain('SSH_HARDENED=1');
+    }
+
+    // Case B: sshd -T fails (exit 1) -> SSH_HARDENED NOT set
+    await writeFile(fakeSshd, '#!/usr/bin/env sh\nexit 1\n', 'utf8');
+    const probeFailing = spawnSync('sh', ['-c', probeSshOnly], {
+      encoding: 'utf8',
+      env: { ...process.env, PATH: `${fakeBinDir}:${process.env['PATH'] ?? ''}` },
+    });
+    expect(probeFailing.status).toBe(0);
+    expect(probeFailing.stdout).not.toContain('SSH_HARDENED=1');
+
+    // Case C: sshd -T outputs all 5 effective directives -> SSH_HARDENED=1
+    await writeFile(
+      fakeSshd,
+      '#!/usr/bin/env sh\nprintf "passwordauthentication no\\nkbdinteractiveauthentication no\\npermitrootlogin no\\npubkeyauthentication yes\\nusepam yes\\n"\n',
+      'utf8',
+    );
+    const probeEffective = spawnSync('sh', ['-c', probeSshOnly], {
+      encoding: 'utf8',
+      env: { ...process.env, PATH: `${fakeBinDir}:${process.env['PATH'] ?? ''}` },
+    });
+    expect(probeEffective.status).toBe(0);
+    expect(probeEffective.stdout).toContain('SSH_HARDENED=1');
   });
 });
