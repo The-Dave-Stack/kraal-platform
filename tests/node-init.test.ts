@@ -496,7 +496,7 @@ describe('node init (E4-06, E4-07, E4-08)', () => {
       "grep -Eq '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\\.d/\\*\\.conf' /etc/ssh/sshd_config",
       'cp -p /etc/ssh/sshd_config /etc/ssh/sshd_config.kraal-bak',
       "printf 'Include /etc/ssh/sshd_config.d/*.conf\\n'",
-      "echo '[ssh-hardening] 4/5 reload ssh' && sshd -t && ",
+      "echo '[ssh-hardening] 4/5 reload ssh' && mkdir -p -m 0755 /run/sshd && sshd -t && ",
       "echo '[ssh-hardening] 5/5 verify sshd -T'",
       "sshd -T | grep -Fxiq 'passwordauthentication no'",
       "sshd -T | grep -Fxiq 'kbdinteractiveauthentication no'",
@@ -740,5 +740,451 @@ describe('node init (E4-06, E4-07, E4-08)', () => {
     });
     expect(probeEffective.status).toBe(0);
     expect(probeEffective.stdout).toContain('SSH_HARDENED=1');
+  });
+
+  it('creates /run/sshd (0755) before sshd -t and sshd -T across ssh-hardening, nativeVerifyCmd, and NODE_STATE_PROBE_SCRIPT', async () => {
+    let capturedProbeScript = '';
+    let capturedHardeningScript = '';
+
+    const incusRunner: LocalCommandRunner = async (command, args) => {
+      if (command === 'incus' && args[0] === '--version') {
+        return { stdout: '6.8\n', stderr: '', exitCode: 0 };
+      }
+      if (command === 'hc' && args[0] === 'machine' && args[1] === 'ls') {
+        return { stdout: '[]\n', stderr: '', exitCode: 0 };
+      }
+      if (command === 'incus' && args[0] === 'info') {
+        return { stdout: 'Name: vm-run-sshd\nStatus: RUNNING\n', stderr: '', exitCode: 0 };
+      }
+      if (command === 'incus' && args[0] === 'exec' && args[5]?.includes('SSH_HARDENED=1')) {
+        capturedProbeScript = args[5];
+        return { stdout: 'SSH_CONF_EXISTS=0\n', stderr: '', exitCode: 0 };
+      }
+      if (
+        command === 'incus' &&
+        args[0] === 'exec' &&
+        args[5]?.includes('[ssh-hardening] 4/5 reload ssh')
+      ) {
+        capturedHardeningScript = args[5];
+        return { stdout: '', stderr: '', exitCode: 0 };
+      }
+      if (command === 'incus' && args[0] === 'list') {
+        return {
+          stdout: JSON.stringify([
+            {
+              name: 'vm-run-sshd',
+              state: {
+                network: {
+                  eth0: {
+                    addresses: [{ family: 'inet', address: '192.0.2.55', scope: 'global' }],
+                  },
+                },
+              },
+            },
+          ]),
+          stderr: '',
+          exitCode: 0,
+        };
+      }
+      return { stdout: '', stderr: '', exitCode: 0 };
+    };
+
+    const incusRes = await runNodeInit({
+      node: 'vm-run-sshd',
+      type: 'incus',
+      apply: true,
+      nodesFile,
+      sshPubkey: sshPubkeyPath,
+      runner: incusRunner,
+    });
+    expect(incusRes.ok).toBe(true);
+
+    // 1) sshHardeningCmd creates /run/sshd right before sshd -t AND in step 5/5 before sshd -T
+    const step4Idx = capturedHardeningScript.indexOf("echo '[ssh-hardening] 4/5 reload ssh'");
+    const mkdirBeforeTestIdx = capturedHardeningScript.indexOf(
+      'mkdir -p -m 0755 /run/sshd',
+      step4Idx,
+    );
+    const sshdTestIdx = capturedHardeningScript.indexOf('sshd -t', step4Idx);
+    expect(mkdirBeforeTestIdx).toBeGreaterThan(step4Idx);
+    expect(mkdirBeforeTestIdx).toBeLessThan(sshdTestIdx);
+
+    const step5Marker = "echo '[ssh-hardening] 5/5 verify sshd -T'";
+    const step5Idx = capturedHardeningScript.indexOf(step5Marker);
+    const afterStep5 = step5Idx + step5Marker.length;
+    const mkdirBeforeVerifyIdx = capturedHardeningScript.indexOf(
+      'mkdir -p -m 0755 /run/sshd',
+      afterStep5,
+    );
+    const sshdVerifyIdx = capturedHardeningScript.indexOf('sshd -T', afterStep5);
+    expect(mkdirBeforeVerifyIdx).toBeGreaterThan(step5Idx);
+    expect(mkdirBeforeVerifyIdx).toBeLessThan(sshdVerifyIdx);
+    expect(capturedHardeningScript).not.toContain('"');
+
+    // 2) nativeVerifyCmd includes mkdir -p -m 0755 /run/sshd before sshd -T and has zero double quotes
+    const { runner: nativeRunner, calls: nativeCalls } = createMockRunner();
+    const nativeRes = await runNodeInit({
+      node: 'native-run-sshd',
+      type: 'native',
+      apply: true,
+      nodesFile,
+      runner: nativeRunner,
+    });
+    expect(nativeRes.ok).toBe(true);
+    const nativeVerifyCall = nativeCalls.find(
+      (c) =>
+        c.command === 'ssh' && c.args[0] === 'native-run-sshd' && c.args[1]?.includes('id kraal'),
+    );
+    expect(nativeVerifyCall).toBeDefined();
+    const nativeCmd = nativeVerifyCall!.args[1]!;
+    expect(nativeCmd).not.toContain('"');
+    expect(nativeCmd.indexOf('mkdir -p -m 0755 /run/sshd')).toBeGreaterThan(-1);
+    expect(nativeCmd.indexOf('mkdir -p -m 0755 /run/sshd')).toBeLessThan(
+      nativeCmd.indexOf('sshd -T'),
+    );
+
+    // 3) NODE_STATE_PROBE_SCRIPT creates /run/sshd (mode 0755) before running sshd -T
+    expect(capturedProbeScript.indexOf('mkdir -p -m 0755 /run/sshd')).toBeGreaterThan(-1);
+    expect(capturedProbeScript.indexOf('mkdir -p -m 0755 /run/sshd')).toBeLessThan(
+      capturedProbeScript.indexOf('sshd -T'),
+    );
+
+    const fakeRunSshd = join(tempDir, 'run-sshd');
+    const fakeDropIn = join(tempDir, '99-kraal.conf');
+    await writeFile(fakeDropIn, 'PasswordAuthentication no\n', 'utf8');
+    const fakeBinDir = join(tempDir, 'fake-sshd-rundir-bin');
+    await mkdir(fakeBinDir, { recursive: true });
+    const fakeSshd = join(fakeBinDir, 'sshd');
+    await writeFile(
+      fakeSshd,
+      [
+        '#!/usr/bin/env sh',
+        `if [ ! -d "${fakeRunSshd}" ]; then`,
+        '  echo "Missing privilege separation directory: /run/sshd" >&2',
+        '  exit 255',
+        'fi',
+        'printf "passwordauthentication no\\nkbdinteractiveauthentication no\\npermitrootlogin no\\npubkeyauthentication yes\\nusepam yes\\n"',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    await chmod(fakeSshd, 0o755);
+
+    const probeSshOnly = capturedProbeScript
+      .split('KRAAL_PW=')[0]!
+      .replaceAll('/etc/ssh/sshd_config.d/99-kraal.conf', fakeDropIn)
+      .replaceAll('/run/sshd', fakeRunSshd);
+
+    const probeRun = spawnSync('sh', ['-c', probeSshOnly], {
+      encoding: 'utf8',
+      env: { ...process.env, PATH: `${fakeBinDir}:${process.env['PATH'] ?? ''}` },
+    });
+    expect(probeRun.status).toBe(0);
+    expect(probeRun.stdout).toContain('SSH_HARDENED=1');
+  });
+
+  it('rolls back ssh-hardening on failure (needsRollback: true) and guards rollback SSH reload when openssh-server is missing', async () => {
+    let capturedRollbackScript = '';
+    const execScripts: string[] = [];
+
+    const runner: LocalCommandRunner = async (command, args) => {
+      if (command === 'incus' && args[0] === '--version') {
+        return { stdout: '6.8\n', stderr: '', exitCode: 0 };
+      }
+      if (command === 'hc' && args[0] === 'machine' && args[1] === 'ls') {
+        return { stdout: '[]\n', stderr: '', exitCode: 0 };
+      }
+      if (command === 'incus' && args[0] === 'info') {
+        return { stdout: 'Name: vm-ssh-fail\nStatus: RUNNING\n', stderr: '', exitCode: 0 };
+      }
+      if (command === 'incus' && args[0] === 'exec' && args[5]?.includes('SSH_HARDENED=1')) {
+        return { stdout: 'SSH_CONF_EXISTS=1\n', stderr: '', exitCode: 0 };
+      }
+      if (
+        command === 'incus' &&
+        args[0] === 'exec' &&
+        args[5]?.includes('[ssh-hardening] 1/5 apt-get update')
+      ) {
+        execScripts.push(args[5]);
+        return {
+          stdout: '[ssh-hardening] 2/5 apt-get install\n',
+          stderr: 'apt failed',
+          exitCode: 100,
+        };
+      }
+      if (
+        command === 'incus' &&
+        args[0] === 'exec' &&
+        args[5]?.includes('systemctl cat ssh.service')
+      ) {
+        capturedRollbackScript = args[5];
+        return { stdout: '', stderr: '', exitCode: 0 };
+      }
+      return { stdout: '', stderr: '', exitCode: 0 };
+    };
+
+    const res = await runNodeInit({
+      node: 'vm-ssh-fail',
+      type: 'incus',
+      apply: true,
+      nodesFile,
+      sshPubkey: sshPubkeyPath,
+      runner,
+    });
+
+    expect(res.ok).toBe(false);
+    expect(res.steps.find((s) => s.id === 'ssh-hardening')?.status).toBe('failed');
+    expect(res.rollback?.attempted).toBe(true);
+    expect(res.rollback?.succeeded).toBe(true);
+    expect(capturedRollbackScript).toContain('systemctl cat ssh.service');
+    expect(capturedRollbackScript).toContain('systemctl cat sshd.service');
+    expect(capturedRollbackScript).not.toContain('"');
+
+    // Execute the exact rollback script in sh -c against fake filesystem + stub systemctl
+    const fakeEtcSsh = join(tempDir, 'rb-etc-ssh');
+    const fakeEtcSshD = join(fakeEtcSsh, 'sshd_config.d');
+    await mkdir(fakeEtcSshD, { recursive: true });
+    const fakeBinDir = join(tempDir, 'rb-bin');
+    await mkdir(fakeBinDir, { recursive: true });
+    const fakeSystemctl = join(fakeBinDir, 'systemctl');
+
+    const localizedRollback = capturedRollbackScript
+      .replaceAll('/etc/ssh/sshd_config.d', fakeEtcSshD)
+      .replaceAll('/etc/ssh/sshd_config', join(fakeEtcSsh, 'sshd_config'));
+
+    // Case 1: neither ssh.service nor sshd.service exists (openssh-server not installed) -> exit 0
+    await writeFile(
+      fakeSystemctl,
+      '#!/usr/bin/env sh\nif [ "$1" = "cat" ]; then exit 1; fi\nexit 99\n',
+      'utf8',
+    );
+    await chmod(fakeSystemctl, 0o755);
+    const rbNoUnit = spawnSync('sh', ['-c', localizedRollback], {
+      encoding: 'utf8',
+      env: { ...process.env, PATH: `${fakeBinDir}:${process.env['PATH'] ?? ''}` },
+    });
+    expect(rbNoUnit.status).toBe(0);
+
+    // Case 2: ssh.service exists and try-reload-or-restart ssh succeeds -> exit 0
+    await writeFile(
+      fakeSystemctl,
+      [
+        '#!/usr/bin/env sh',
+        'if [ "$1" = "cat" ] && [ "$2" = "ssh.service" ]; then exit 0; fi',
+        'if [ "$1" = "try-reload-or-restart" ] && [ "$2" = "ssh" ]; then exit 0; fi',
+        'exit 1',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    const rbSshOk = spawnSync('sh', ['-c', localizedRollback], {
+      encoding: 'utf8',
+      env: { ...process.env, PATH: `${fakeBinDir}:${process.env['PATH'] ?? ''}` },
+    });
+    expect(rbSshOk.status).toBe(0);
+
+    // Case 3: ssh.service exists and try-reload-or-restart ssh fails -> fails closed (non-zero)
+    await writeFile(
+      fakeSystemctl,
+      [
+        '#!/usr/bin/env sh',
+        'if [ "$1" = "cat" ] && [ "$2" = "ssh.service" ]; then exit 0; fi',
+        'if [ "$1" = "try-reload-or-restart" ] && [ "$2" = "ssh" ]; then exit 1; fi',
+        'exit 0',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    const rbSshFail = spawnSync('sh', ['-c', localizedRollback], {
+      encoding: 'utf8',
+      env: { ...process.env, PATH: `${fakeBinDir}:${process.env['PATH'] ?? ''}` },
+    });
+    expect(rbSshFail.status).not.toBe(0);
+
+    // Case 4: only sshd.service exists and try-reload-or-restart sshd fails -> fails closed (non-zero)
+    await writeFile(
+      fakeSystemctl,
+      [
+        '#!/usr/bin/env sh',
+        'if [ "$1" = "cat" ] && [ "$2" = "sshd.service" ]; then exit 0; fi',
+        'if [ "$1" = "cat" ]; then exit 1; fi',
+        'if [ "$1" = "try-reload-or-restart" ] && [ "$2" = "sshd" ]; then exit 1; fi',
+        'exit 0',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    const rbSshdFail = spawnSync('sh', ['-c', localizedRollback], {
+      encoding: 'utf8',
+      env: { ...process.env, PATH: `${fakeBinDir}:${process.env['PATH'] ?? ''}` },
+    });
+    expect(rbSshdFail.status).not.toBe(0);
+  });
+
+  it('clears stale .kraal-bak files before ssh-hardening backups, cleans them up on success, and keeps them for rollback on failure', async () => {
+    // 1) Success path on existing VM with pre-existing 99-kraal.conf
+    const successCalls: RecordedCall[] = [];
+    const successRunner: LocalCommandRunner = async (command, args) => {
+      successCalls.push({ command, args });
+      if (command === 'incus' && args[0] === '--version') {
+        return { stdout: '6.8\n', stderr: '', exitCode: 0 };
+      }
+      if (command === 'hc' && args[0] === 'machine' && args[1] === 'ls') {
+        return { stdout: '[]\n', stderr: '', exitCode: 0 };
+      }
+      if (command === 'incus' && args[0] === 'info') {
+        return { stdout: 'Name: vm-bak-ok\nStatus: RUNNING\n', stderr: '', exitCode: 0 };
+      }
+      if (command === 'incus' && args[0] === 'exec' && args[5]?.includes('SSH_HARDENED=1')) {
+        return { stdout: 'SSH_CONF_EXISTS=1\n', stderr: '', exitCode: 0 };
+      }
+      if (command === 'incus' && args[0] === 'list') {
+        return {
+          stdout: JSON.stringify([
+            {
+              name: 'vm-bak-ok',
+              state: {
+                network: {
+                  eth0: {
+                    addresses: [{ family: 'inet', address: '192.0.2.77', scope: 'global' }],
+                  },
+                },
+              },
+            },
+          ]),
+          stderr: '',
+          exitCode: 0,
+        };
+      }
+      return { stdout: '', stderr: '', exitCode: 0 };
+    };
+
+    const okRes = await runNodeInit({
+      node: 'vm-bak-ok',
+      type: 'incus',
+      apply: true,
+      nodesFile,
+      sshPubkey: sshPubkeyPath,
+      runner: successRunner,
+    });
+    expect(okRes.ok).toBe(true);
+
+    const hardeningCall = successCalls.find(
+      (c) =>
+        c.command === 'incus' &&
+        c.args[0] === 'exec' &&
+        c.args[5]?.includes('[ssh-hardening] 1/5 apt-get update'),
+    );
+    expect(hardeningCall).toBeDefined();
+    const hardeningScript = hardeningCall!.args[5]!;
+    const staleRmPrefix =
+      'rm -f /etc/ssh/sshd_config.kraal-bak /etc/ssh/sshd_config.d/.99-kraal.conf.kraal-bak && ';
+    expect(hardeningScript.startsWith(staleRmPrefix)).toBe(true);
+    expect(hardeningScript.indexOf(staleRmPrefix)).toBeLessThan(
+      hardeningScript.indexOf(
+        'cp -p /etc/ssh/sshd_config.d/99-kraal.conf /etc/ssh/sshd_config.d/.99-kraal.conf.kraal-bak',
+      ),
+    );
+
+    const cleanupCall = successCalls.find(
+      (c) =>
+        c.command === 'incus' &&
+        c.args.join(' ') ===
+          'exec vm-bak-ok -- rm -f /etc/ssh/sshd_config.kraal-bak /etc/ssh/sshd_config.d/.99-kraal.conf.kraal-bak',
+    );
+    expect(cleanupCall).toBeDefined();
+
+    // 2) Failure in a subsequent step must NOT run post-success cleanup, and must run rollback to restore backups
+    const failCalls: RecordedCall[] = [];
+    const failRunner: LocalCommandRunner = async (command, args) => {
+      failCalls.push({ command, args });
+      if (command === 'incus' && args[0] === '--version') {
+        return { stdout: '6.8\n', stderr: '', exitCode: 0 };
+      }
+      if (command === 'hc' && args[0] === 'machine' && args[1] === 'ls') {
+        return { stdout: '[]\n', stderr: '', exitCode: 0 };
+      }
+      if (command === 'incus' && args[0] === 'info') {
+        return { stdout: 'Name: vm-bak-fail\nStatus: RUNNING\n', stderr: '', exitCode: 0 };
+      }
+      if (command === 'incus' && args[0] === 'exec' && args[5]?.includes('SSH_HARDENED=1')) {
+        return { stdout: 'SSH_CONF_EXISTS=1\n', stderr: '', exitCode: 0 };
+      }
+      if (command === 'incus' && args[0] === 'exec' && args[5]?.includes('usermod')) {
+        return { stdout: '', stderr: 'usermod failed', exitCode: 1 };
+      }
+      return { stdout: '', stderr: '', exitCode: 0 };
+    };
+
+    const failRes = await runNodeInit({
+      node: 'vm-bak-fail',
+      type: 'incus',
+      apply: true,
+      nodesFile: join(tempDir, 'nodes-fail.json'),
+      sshPubkey: sshPubkeyPath,
+      runner: failRunner,
+    });
+    expect(failRes.ok).toBe(false);
+    expect(failRes.rollback?.attempted).toBe(true);
+    expect(failRes.rollback?.succeeded).toBe(true);
+    expect(
+      failCalls.some(
+        (c) =>
+          c.command === 'incus' &&
+          c.args.join(' ') ===
+            'exec vm-bak-fail -- rm -f /etc/ssh/sshd_config.kraal-bak /etc/ssh/sshd_config.d/.99-kraal.conf.kraal-bak',
+      ),
+    ).toBe(false);
+    expect(
+      failCalls.some(
+        (c) =>
+          c.command === 'incus' &&
+          c.args[5]?.includes(
+            'mv -f /etc/ssh/sshd_config.d/.99-kraal.conf.kraal-bak /etc/ssh/sshd_config.d/99-kraal.conf',
+          ),
+      ),
+    ).toBe(true);
+
+    // 3) When ssh-hardening is already_satisfied, post-success backup cleanup is skipped
+    const satisfiedCalls: RecordedCall[] = [];
+    const satisfiedRunner: LocalCommandRunner = async (command, args) => {
+      satisfiedCalls.push({ command, args });
+      if (command === 'incus' && args[0] === '--version') {
+        return { stdout: '6.8\n', stderr: '', exitCode: 0 };
+      }
+      if (command === 'hc' && args[0] === 'machine' && args[1] === 'ls') {
+        return { stdout: JSON.stringify([{ name: 'vm-bak-sat' }]), stderr: '', exitCode: 0 };
+      }
+      if (command === 'incus' && args[0] === 'info') {
+        return { stdout: 'Name: vm-bak-sat\nStatus: RUNNING\n', stderr: '', exitCode: 0 };
+      }
+      if (command === 'incus' && args[0] === 'exec' && args[5]?.includes('SSH_HARDENED=1')) {
+        return {
+          stdout:
+            'SSH_CONF_EXISTS=1\nSSH_HARDENED=1\nKRAAL_SHADOW_UNLOCKED=1\nADMIN_SHADOW_UNLOCKED=1\nSYSCTL_OK=1\nLINGER=yes\nTOOLCHAIN_OK=1\n',
+          stderr: '',
+          exitCode: 0,
+        };
+      }
+      return { stdout: '', stderr: '', exitCode: 0 };
+    };
+
+    const satRes = await runNodeInit({
+      node: 'vm-bak-sat',
+      type: 'incus',
+      apply: true,
+      nodesFile: join(tempDir, 'nodes-sat.json'),
+      sshPubkey: sshPubkeyPath,
+      runner: satisfiedRunner,
+    });
+    expect(satRes.ok).toBe(true);
+    expect(
+      satisfiedCalls.some(
+        (c) =>
+          c.command === 'incus' &&
+          c.args.join(' ') ===
+            'exec vm-bak-sat -- rm -f /etc/ssh/sshd_config.kraal-bak /etc/ssh/sshd_config.d/.99-kraal.conf.kraal-bak',
+      ),
+    ).toBe(false);
   });
 });

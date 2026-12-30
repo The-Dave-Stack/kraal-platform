@@ -102,7 +102,7 @@ const DEFAULT_SSH_KEY_NAMES = new Set([
 ]);
 
 const SSHD_EFFECTIVE_VERIFY_CMD =
-  "sshd -T | grep -Fxiq 'passwordauthentication no' && sshd -T | grep -Fxiq 'kbdinteractiveauthentication no' && sshd -T | grep -Fxiq 'permitrootlogin no' && sshd -T | grep -Fxiq 'pubkeyauthentication yes' && sshd -T | grep -Fxiq 'usepam yes'";
+  "mkdir -p -m 0755 /run/sshd && sshd -T | grep -Fxiq 'passwordauthentication no' && sshd -T | grep -Fxiq 'kbdinteractiveauthentication no' && sshd -T | grep -Fxiq 'permitrootlogin no' && sshd -T | grep -Fxiq 'pubkeyauthentication yes' && sshd -T | grep -Fxiq 'usepam yes'";
 
 const NODE_STATE_PROBE_SCRIPT = [
   'if [ -f /etc/ssh/sshd_config.d/99-kraal.conf ]; then',
@@ -110,6 +110,7 @@ const NODE_STATE_PROBE_SCRIPT = [
   'else',
   '  echo "SSH_CONF_EXISTS=0"',
   'fi',
+  'mkdir -p -m 0755 /run/sshd 2>/dev/null || true',
   'SSHD_T_OUT=$(sshd -T 2>/dev/null || true)',
   'if [ -f /etc/ssh/sshd_config.d/99-kraal.conf ] \\',
   '  && [ -n "$SSHD_T_OUT" ] \\',
@@ -881,17 +882,21 @@ export async function runNodeInit(options: NodeInitRunOptions): Promise<NodeInit
 
     const sshReloadCmd =
       '(systemctl try-reload-or-restart ssh || systemctl try-reload-or-restart sshd)';
+    const sshRollbackReloadCmd =
+      'if systemctl cat ssh.service >/dev/null 2>&1; then systemctl try-reload-or-restart ssh; elif systemctl cat sshd.service >/dev/null 2>&1; then systemctl try-reload-or-restart sshd; fi';
     const sshConfBackupPrefix = existingState.sshConfExists
       ? 'cp -p /etc/ssh/sshd_config.d/99-kraal.conf /etc/ssh/sshd_config.d/.99-kraal.conf.kraal-bak && '
       : '';
     const ensureSshdIncludeCmd =
       "(grep -Eq '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\\.d/\\*\\.conf' /etc/ssh/sshd_config || { cp -p /etc/ssh/sshd_config /etc/ssh/sshd_config.kraal-bak && (printf 'Include /etc/ssh/sshd_config.d/*.conf\\n'; cat /etc/ssh/sshd_config.kraal-bak) > /etc/ssh/sshd_config; })";
-    const sshHardeningCmd = `${sshConfBackupPrefix}echo '[ssh-hardening] 1/5 apt-get update' && DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get -o DPkg::Lock::Timeout=120 update </dev/null && echo '[ssh-hardening] 2/5 apt-get install' && DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a UCF_FORCE_CONFFNEW=1 apt-get install -y -o DPkg::Lock::Timeout=120 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold openssh-server git gh jq curl build-essential ca-certificates gnupg unzip </dev/null && echo '[ssh-hardening] 3/5 write 99-kraal.conf' && printf 'PasswordAuthentication no\\nKbdInteractiveAuthentication no\\nPermitRootLogin no\\nPubkeyAuthentication yes\\nUsePAM yes\\n' > /etc/ssh/sshd_config.d/99-kraal.conf && ${ensureSshdIncludeCmd} && echo '[ssh-hardening] 4/5 reload ssh' && sshd -t && ${sshReloadCmd} && echo '[ssh-hardening] 5/5 verify sshd -T' && ${SSHD_EFFECTIVE_VERIFY_CMD}`;
+    const sshHardeningCmd = `rm -f /etc/ssh/sshd_config.kraal-bak /etc/ssh/sshd_config.d/.99-kraal.conf.kraal-bak && ${sshConfBackupPrefix}echo '[ssh-hardening] 1/5 apt-get update' && DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get -o DPkg::Lock::Timeout=120 update </dev/null && echo '[ssh-hardening] 2/5 apt-get install' && DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a UCF_FORCE_CONFFNEW=1 apt-get install -y -o DPkg::Lock::Timeout=120 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold openssh-server git gh jq curl build-essential ca-certificates gnupg unzip </dev/null && echo '[ssh-hardening] 3/5 write 99-kraal.conf' && printf 'PasswordAuthentication no\\nKbdInteractiveAuthentication no\\nPermitRootLogin no\\nPubkeyAuthentication yes\\nUsePAM yes\\n' > /etc/ssh/sshd_config.d/99-kraal.conf && ${ensureSshdIncludeCmd} && echo '[ssh-hardening] 4/5 reload ssh' && mkdir -p -m 0755 /run/sshd && sshd -t && ${sshReloadCmd} && echo '[ssh-hardening] 5/5 verify sshd -T' && ${SSHD_EFFECTIVE_VERIFY_CMD}`;
     const restoreSshdConfigCmd =
       '(! test -f /etc/ssh/sshd_config.kraal-bak || mv -f /etc/ssh/sshd_config.kraal-bak /etc/ssh/sshd_config)';
+    const restoreKraalConfCmd =
+      '(! test -f /etc/ssh/sshd_config.d/.99-kraal.conf.kraal-bak || mv -f /etc/ssh/sshd_config.d/.99-kraal.conf.kraal-bak /etc/ssh/sshd_config.d/99-kraal.conf)';
     const sshHardeningRollbackCmd = existingState.sshConfExists
-      ? `mv -f /etc/ssh/sshd_config.d/.99-kraal.conf.kraal-bak /etc/ssh/sshd_config.d/99-kraal.conf && ${restoreSshdConfigCmd} && ${sshReloadCmd}`
-      : `rm -f /etc/ssh/sshd_config.d/99-kraal.conf && ${restoreSshdConfigCmd} && ${sshReloadCmd}`;
+      ? `${restoreKraalConfCmd} && ${restoreSshdConfigCmd} && ${sshRollbackReloadCmd}`
+      : `rm -f /etc/ssh/sshd_config.d/99-kraal.conf && ${restoreSshdConfigCmd} && ${sshRollbackReloadCmd}`;
     const sshHardeningRollbackDisplay = `incus exec ${node} -- sh -c "${sshHardeningRollbackCmd}"`;
 
     executableSteps.push({
@@ -916,12 +921,17 @@ export async function runNodeInit(options: NodeInitRunOptions): Promise<NodeInit
       ...(existingState.sshHardened
         ? {}
         : {
-            execute: () =>
-              runCmd(
+            execute: async () => {
+              const res = await runCmd(
                 'incus',
                 ['exec', node, '--', 'sh', '-c', sshHardeningCmd],
                 NODE_INIT_TIMEOUTS.sshHardening,
-              ),
+              );
+              if (!res.ok) {
+                return { ...res, needsRollback: true };
+              }
+              return res;
+            },
             rollback: async () => {
               const res = await runCmd(
                 'incus',
@@ -1460,6 +1470,31 @@ export async function runNodeInit(options: NodeInitRunOptions): Promise<NodeInit
 
     entry.step.status = 'applied';
     appliedEntries.push(entry);
+  }
+
+  if (
+    nodeType === 'incus' &&
+    appliedEntries.some(
+      (entry) => entry.step.id === 'ssh-hardening' && entry.step.status === 'applied',
+    )
+  ) {
+    try {
+      await runner(
+        'incus',
+        [
+          'exec',
+          node,
+          '--',
+          'rm',
+          '-f',
+          '/etc/ssh/sshd_config.kraal-bak',
+          '/etc/ssh/sshd_config.d/.99-kraal.conf.kraal-bak',
+        ],
+        { timeoutMs: NODE_INIT_TIMEOUTS.probe },
+      );
+    } catch {
+      // Best-effort cleanup of backup files after successful init.
+    }
   }
 
   const rollbackCommands = appliedEntries
